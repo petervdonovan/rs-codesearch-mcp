@@ -14,6 +14,8 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-syn = {version = "2.0.106", features = ["full", "visit"]}
+bumpalo = "3.19.0"
 expect-test = "1.5.1"
 proc-macro2 = {version = "1.0.101", features = ["span-locations"]}
+quote = "1.0.40"
+syn = {version = "2.0.106", features = ["full", "visit"]}

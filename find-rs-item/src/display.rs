@@ -1,6 +1,60 @@
 use syn::spanned::Spanned;
 use std::fmt;
-use crate::{StackEntry, SearchResult};
+use crate::{StackEntry, SearchResult, FoundItem};
+
+/// Format a syn impl block with its trait/type information and span.
+/// Returns strings like "impl @ [2:8, 4:9)" for inherent impls or
+/// "impl Display for MyStruct @ [2:8, 4:9)" for trait impls.
+fn format_impl_block_with_span(item_impl: &syn::ItemImpl) -> String {
+    let span = item_impl.span();
+    let span_str = format_span(span);
+    
+    let impl_description = if let Some((_, trait_path, _)) = &item_impl.trait_ {
+        // This is a trait impl
+        let trait_name = format_path(trait_path);
+        let self_type = format_type(&item_impl.self_ty);
+        format!("impl {} for {}", trait_name, self_type)
+    } else {
+        // This is an inherent impl
+        let self_type = format_type(&item_impl.self_ty);
+        format!("impl {}", self_type)
+    };
+    
+    format!("{} @ {}", impl_description, span_str)
+}
+
+/// Format a syn::Path as a string for display purposes.
+fn format_path(path: &syn::Path) -> String {
+    path.segments
+        .iter()
+        .map(|seg| seg.ident.to_string())
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+/// Format a syn::Type as a string for display purposes.
+fn format_type(ty: &syn::Type) -> String {
+    quote::quote!(#ty).to_string()
+}
+/// Returns a string like "fn @ [2:8, 4:9)" for impl items.
+fn format_impl_item_with_span(impl_item: &syn::ImplItem) -> String {
+    let item_type = get_impl_item_type_name(impl_item);
+    let span = impl_item.span();
+    let span_str = format_span(span);
+    format!("{} @ {}", item_type, span_str)
+}
+
+/// Get the type name of a syn::ImplItem as a string.
+fn get_impl_item_type_name(impl_item: &syn::ImplItem) -> &'static str {
+    match impl_item {
+        syn::ImplItem::Const(_) => "const",
+        syn::ImplItem::Fn(_) => "fn",
+        syn::ImplItem::Type(_) => "type",
+        syn::ImplItem::Macro(_) => "macro",
+        syn::ImplItem::Verbatim(_) => "verbatim",
+        _ => "unknown",
+    }
+}
 
 /// Format a syn item with its type and span information.
 /// Returns a string like "fn @ [2:8, 4:9)" or "struct @ [17:0, 23:1)"
@@ -54,15 +108,26 @@ fn format_span(span: proc_macro2::Span) -> String {
 
 impl<'ast> fmt::Display for StackEntry<'ast> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mod_item = syn::Item::Mod(self.item_mod.clone());
-        let item_display = format_item_with_span(&mod_item);
-        write!(f, "{}", item_display)
+        match self {
+            StackEntry::Module(item_mod) => {
+                let mod_item = syn::Item::Mod((*item_mod).clone());
+                let item_display = format_item_with_span(&mod_item);
+                write!(f, "{}", item_display)
+            }
+            StackEntry::ImplBlock(item_impl) => {
+                let item_display = format_impl_block_with_span(item_impl);
+                write!(f, "{}", item_display)
+            }
+        }
     }
 }
 
 impl<'ast> fmt::Display for SearchResult<'ast> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let item_display = format_item_with_span(self.item);
+        let item_display = match &self.found_item {
+            FoundItem::Item(item) => format_item_with_span(item),
+            FoundItem::ImplItem(impl_item) => format_impl_item_with_span(impl_item),
+        };
         
         if self.context.is_empty() {
             write!(f, "{}", item_display)
@@ -173,9 +238,7 @@ mod tests {
     #[test]
     fn test_stack_entry_display() {
         let mod_item: syn::ItemMod = parse_quote! { mod test {} };
-        let entry = StackEntry {
-            item_mod: &mod_item,
-        };
+        let entry = StackEntry::Module(&mod_item);
         check(&entry.to_string(), expect!["mod @ [1:0, 1:0)"]);
     }
 
@@ -184,7 +247,7 @@ mod tests {
         let item: syn::Item = parse_quote! { struct MyStruct {} };
         let result = SearchResult {
             context: vec![],
-            item: &item,
+            found_item: FoundItem::Item(&item),
         };
         check(&result.to_string(), expect!["struct @ [1:0, 1:0)"]);
     }
@@ -196,14 +259,10 @@ mod tests {
         
         let result = SearchResult {
             context: vec![
-                StackEntry {
-                    item_mod: &mod_item,
-                },
-                StackEntry {
-                    item_mod: &mod_item,
-                },
+                StackEntry::Module(&mod_item),
+                StackEntry::Module(&mod_item),
             ],
-            item: &fn_item,
+            found_item: FoundItem::Item(&fn_item),
         };
         check(&result.to_string(), expect!["mod @ [1:0, 1:0) -> mod @ [1:0, 1:0) -> fn @ [1:0, 1:0)"]);
     }

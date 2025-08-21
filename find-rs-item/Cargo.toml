@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-syn.workspace = true
+bumpalo.workspace = true
 expect-test.workspace = true
 proc-macro2.workspace = true
+quote.workspace = true
+syn.workspace = true
