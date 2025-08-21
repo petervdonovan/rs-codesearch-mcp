@@ -122,6 +122,12 @@ impl<'ast> fmt::Display for StackEntry<'ast> {
                 let item_display = format_impl_block_with_span(item_impl);
                 write!(f, "{}", item_display)
             }
+            StackEntry::FileModule { snake_name } => {
+                write!(f, "mod {} @ [1:0, 1:0)", snake_name)
+            }
+            StackEntry::Crate { snake_name } => {
+                write!(f, "crate {} @ [1:0, 1:0)", snake_name)
+            }
         }
     }
 }

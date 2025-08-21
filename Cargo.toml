@@ -21,3 +21,4 @@ proc-macro2 = {version = "1.0.101", features = ["span-locations"]}
 quote = "1.0.40"
 syn = {version = "2.0.106", features = ["full", "visit"]}
 thiserror = "2.0.16"
+toml = "0.8.19"

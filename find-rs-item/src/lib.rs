@@ -1,12 +1,19 @@
 use syn::visit::Visit;
 
 mod display;
-mod fs;
+pub mod fs;
 
 /// Find all items with paths matching the given query.
 pub fn find<'ast>(f: &'ast syn::File, query: &Query) -> Vec<SearchResult<'ast>> {
+    find_with_context(f, query, Vec::new())
+}
+
+/// Find all items with paths matching the given query, starting with the given context stack.
+/// This allows filesystem search to inject crate and module context before the search begins,
+/// enabling queries like "crate_name::MyStruct" to work correctly.
+pub fn find_with_context<'ast>(f: &'ast syn::File, query: &Query, initial_context: Vec<StackEntry<'ast>>) -> Vec<SearchResult<'ast>> {
     let mut visitor = SearchVisitor {
-        stack: Vec::new(),
+        stack: initial_context,
         query,
         results: Vec::new(),
         scopes: vec![Scope {
@@ -46,9 +53,15 @@ struct Scope<'ast> {
 }
 
 #[derive(Clone)]
-enum StackEntry<'ast> {
+pub enum StackEntry<'ast> {
     Module(&'ast syn::ItemMod),
     ImplBlock(&'ast syn::ItemImpl),
+    FileModule {
+        snake_name: &'ast syn::Ident,
+    },
+    Crate {
+        snake_name: &'ast syn::Ident
+    }
 }
 
 impl<'a, 'ast> Visit<'ast> for SearchVisitor<'a, 'ast> {
@@ -229,6 +242,8 @@ impl<'a, 'ast> SearchVisitor<'a, 'ast> {
                     _ => panic!("Unsupported impl type"),
                 }
             }
+            StackEntry::FileModule { snake_name } => snake_name,
+            StackEntry::Crate { snake_name } => snake_name,
         }
     }
 
