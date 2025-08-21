@@ -9,16 +9,18 @@ pub fn find<'ast>(f: &'ast syn::File, query: &Query) -> Vec<SearchResult<'ast>> 
         stack: Vec::new(),
         query,
         results: Vec::new(),
-        scopes: vec![Scope { use_statements: Vec::new() }], // Start with one scope for the file level
+        scopes: vec![Scope {
+            use_statements: Vec::new(),
+        }], // Start with one scope for the file level
     };
-    
+
     visitor.visit_file(f);
     visitor.results
 }
 
 pub struct Query {
     /// Must be a TypePath; angle-bracketed or parenthesized generic arguments are ignored.
-    path_suffix: syn::TypePath
+    path_suffix: syn::TypePath,
 }
 
 pub struct SearchResult<'ast> {
@@ -53,10 +55,11 @@ impl<'a, 'ast> Visit<'ast> for SearchVisitor<'a, 'ast> {
     fn visit_item(&mut self, item: &'ast syn::Item) {
         // Track use statements in the current scope
         if let syn::Item::Use(use_item) = item
-            && let Some(current_scope) = self.scopes.last_mut() {
-                current_scope.use_statements.push(use_item);
-            }
-        
+            && let Some(current_scope) = self.scopes.last_mut()
+        {
+            current_scope.use_statements.push(use_item);
+        }
+
         // Check if this item matches our query
         if self.item_matches(item) {
             let result = SearchResult {
@@ -74,13 +77,15 @@ impl<'a, 'ast> Visit<'ast> for SearchVisitor<'a, 'ast> {
         // Push this module to the stack
         let stack_entry = StackEntry::Module(item_mod);
         self.stack.push(stack_entry);
-        
+
         // Push a new scope for this module
-        self.scopes.push(Scope { use_statements: Vec::new() });
-        
+        self.scopes.push(Scope {
+            use_statements: Vec::new(),
+        });
+
         // Continue with default visiting behavior
         syn::visit::visit_item_mod(self, item_mod);
-        
+
         // Pop the module from the stack and its scope
         self.stack.pop();
         self.scopes.pop();
@@ -95,10 +100,10 @@ impl<'a, 'ast> Visit<'ast> for SearchVisitor<'a, 'ast> {
         // Push this impl block to the stack since it could match
         let stack_entry = StackEntry::ImplBlock(item_impl);
         self.stack.push(stack_entry);
-        
+
         // Continue with default visiting behavior - this will automatically visit items inside
         syn::visit::visit_item_impl(self, item_impl);
-        
+
         // Pop the impl block from the stack
         self.stack.pop();
     }
@@ -122,7 +127,7 @@ impl<'a, 'ast> SearchVisitor<'a, 'ast> {
     /// Try to fully qualify a path using the tracked use statements
     fn try_qualify_path(&self, path: &syn::Path) -> Vec<syn::Path> {
         let mut candidates = vec![path.clone()]; // Original path as fallback
-        
+
         // Try to expand the path using use statements that are currently in scope
         for scope in &self.scopes {
             for use_item in &scope.use_statements {
@@ -131,58 +136,70 @@ impl<'a, 'ast> SearchVisitor<'a, 'ast> {
                 }
             }
         }
-        
+
         candidates
     }
-    
+
     /// Try to expand a path using a specific use statement
     fn expand_path_with_use(&self, path: &syn::Path, use_item: &syn::ItemUse) -> Option<syn::Path> {
-        self.expand_path_with_use_tree(path, &use_item.tree, &syn::Path {
-            leading_colon: use_item.leading_colon,
-            segments: syn::punctuated::Punctuated::new(),
-        })
+        Self::expand_path_with_use_tree(
+            path,
+            &use_item.tree,
+            &syn::Path {
+                leading_colon: use_item.leading_colon,
+                segments: syn::punctuated::Punctuated::new(),
+            },
+        )
     }
-    
+
     /// Recursively expand a path using a use tree
-    fn expand_path_with_use_tree(&self, path: &syn::Path, use_tree: &syn::UseTree, prefix: &syn::Path) -> Option<syn::Path> {
+    fn expand_path_with_use_tree(
+        path: &syn::Path,
+        use_tree: &syn::UseTree,
+        prefix: &syn::Path,
+    ) -> Option<syn::Path> {
         match use_tree {
             syn::UseTree::Path(use_path) => {
                 let mut new_prefix = prefix.clone();
                 new_prefix.segments.push(use_path.ident.clone().into());
-                self.expand_path_with_use_tree(path, &use_path.tree, &new_prefix)
+                Self::expand_path_with_use_tree(path, &use_path.tree, &new_prefix)
             }
             syn::UseTree::Name(use_name) => {
                 // Check if this use statement applies to our path
                 if let Some(first_segment) = path.segments.first()
-                    && first_segment.ident == use_name.ident {
-                        // Replace the first segment with the full prefix
-                        let mut qualified_path = prefix.clone();
-                        qualified_path.segments.push(use_name.ident.clone().into());
-                        
-                        // Add the remaining segments from the original path
-                        for segment in path.segments.iter().skip(1) {
-                            qualified_path.segments.push(segment.clone());
-                        }
-                        
-                        return Some(qualified_path);
+                    && first_segment.ident == use_name.ident
+                {
+                    // Replace the first segment with the full prefix
+                    let mut qualified_path = prefix.clone();
+                    qualified_path.segments.push(use_name.ident.clone().into());
+
+                    // Add the remaining segments from the original path
+                    for segment in path.segments.iter().skip(1) {
+                        qualified_path.segments.push(segment.clone());
                     }
+
+                    return Some(qualified_path);
+                }
                 None
             }
             syn::UseTree::Rename(use_rename) => {
                 // Check if this rename applies to our path
                 if let Some(first_segment) = path.segments.first()
-                    && first_segment.ident == use_rename.rename {
-                        // Replace the renamed identifier with the original
-                        let mut qualified_path = prefix.clone();
-                        qualified_path.segments.push(use_rename.ident.clone().into());
-                        
-                        // Add the remaining segments from the original path
-                        for segment in path.segments.iter().skip(1) {
-                            qualified_path.segments.push(segment.clone());
-                        }
-                        
-                        return Some(qualified_path);
+                    && first_segment.ident == use_rename.rename
+                {
+                    // Replace the renamed identifier with the original
+                    let mut qualified_path = prefix.clone();
+                    qualified_path
+                        .segments
+                        .push(use_rename.ident.clone().into());
+
+                    // Add the remaining segments from the original path
+                    for segment in path.segments.iter().skip(1) {
+                        qualified_path.segments.push(segment.clone());
                     }
+
+                    return Some(qualified_path);
+                }
                 None
             }
             syn::UseTree::Glob(_) => {
@@ -193,7 +210,7 @@ impl<'a, 'ast> SearchVisitor<'a, 'ast> {
             syn::UseTree::Group(use_group) => {
                 // Try each item in the group
                 for tree in &use_group.items {
-                    if let Some(qualified) = self.expand_path_with_use_tree(path, tree, prefix) {
+                    if let Some(qualified) = Self::expand_path_with_use_tree(path, tree, prefix) {
                         return Some(qualified);
                     }
                 }
@@ -208,9 +225,7 @@ impl<'a, 'ast> SearchVisitor<'a, 'ast> {
             StackEntry::ImplBlock(item_impl) => {
                 // For impl blocks, extract the type identifier
                 match &*item_impl.self_ty {
-                    syn::Type::Path(type_path) => {
-                        &type_path.path.segments.last().unwrap().ident
-                    }
+                    syn::Type::Path(type_path) => &type_path.path.segments.last().unwrap().ident,
                     _ => panic!("Unsupported impl type"),
                 }
             }
@@ -219,21 +234,7 @@ impl<'a, 'ast> SearchVisitor<'a, 'ast> {
 
     fn item_matches(&self, item: &syn::Item) -> bool {
         // Get the identifier from the item
-        let item_ident = match item {
-            syn::Item::Fn(item_fn) => Some(&item_fn.sig.ident),
-            syn::Item::Struct(item_struct) => Some(&item_struct.ident),
-            syn::Item::Enum(item_enum) => Some(&item_enum.ident),
-            syn::Item::Trait(item_trait) => Some(&item_trait.ident),
-            syn::Item::Type(item_type) => Some(&item_type.ident),
-            syn::Item::Const(item_const) => Some(&item_const.ident),
-            syn::Item::Static(item_static) => Some(&item_static.ident),
-            syn::Item::Mod(item_mod) => Some(&item_mod.ident),
-            syn::Item::Union(item_union) => Some(&item_union.ident),
-            syn::Item::TraitAlias(item_trait_alias) => Some(&item_trait_alias.ident),
-            // Items without simple identifiers
-            syn::Item::Use(_) | syn::Item::ExternCrate(_) | syn::Item::ForeignMod(_) |
-            syn::Item::Impl(_) | syn::Item::Macro(_) | syn::Item::Verbatim(_) | _ => None,
-        };
+        let item_ident = get_item_ident(item);
 
         item_ident.is_some_and(|ident| self.path_matches(ident))
     }
@@ -260,22 +261,35 @@ impl<'a, 'ast> SearchVisitor<'a, 'ast> {
 
         // Since we only recurse into impl blocks that could match, we just need to check
         // if the item identifier matches the final segment of the query path
-        item_ident.zip(self.query.path_suffix.path.segments.last())
+        item_ident
+            .zip(self.query.path_suffix.path.segments.last())
             .is_some_and(|(item_ident, last_segment)| item_ident == &last_segment.ident)
     }
 
-    fn impl_block_matches_qualified_path(&self, impl_block: &syn::ItemImpl, qself: &syn::QSelf) -> bool {
+    fn impl_block_matches_qualified_path(
+        &self,
+        impl_block: &syn::ItemImpl,
+        qself: &syn::QSelf,
+    ) -> bool {
         // Extract the self type from the qualified path (e.g., "Type" from "<Type as Trait>")
         let qself_type = &qself.ty;
-        
+
         // Check if the impl block's self type matches and it's a trait impl
-        self.types_match(&impl_block.self_ty, qself_type) &&
-        impl_block.trait_.as_ref().is_some_and(|(_, trait_path, _)| {
-            let trait_segments: Vec<_> = self.query.path_suffix.path.segments.iter()
-                .take(self.query.path_suffix.path.segments.len() - 1) // All segments except the last one (which is the item name)
-                .collect();
-            self.trait_paths_match(trait_path, &trait_segments)
-        })
+        self.types_match(&impl_block.self_ty, qself_type)
+            && impl_block
+                .trait_
+                .as_ref()
+                .is_some_and(|(_, trait_path, _)| {
+                    let trait_segments: Vec<_> = self
+                        .query
+                        .path_suffix
+                        .path
+                        .segments
+                        .iter()
+                        .take(self.query.path_suffix.path.segments.len() - 1) // All segments except the last one (which is the item name)
+                        .collect();
+                    self.trait_paths_match(trait_path, &trait_segments)
+                })
     }
 
     fn types_match(&self, impl_type: &syn::Type, query_type: &syn::Type) -> bool {
@@ -292,13 +306,17 @@ impl<'a, 'ast> SearchVisitor<'a, 'ast> {
             }
         }
     }
-    
-    fn type_paths_match_with_qualification(&self, impl_path: &syn::TypePath, query_path: &syn::TypePath) -> bool {
+
+    fn type_paths_match_with_qualification(
+        &self,
+        impl_path: &syn::TypePath,
+        query_path: &syn::TypePath,
+    ) -> bool {
         // First try direct structural comparison
         if self.type_paths_match(impl_path, query_path) {
             return true;
         }
-        
+
         // If direct comparison fails, try qualification-aware matching
         // For now, focus on the path part (ignoring qself for simplicity)
         if impl_path.qself.is_none() && query_path.qself.is_none() {
@@ -307,61 +325,93 @@ impl<'a, 'ast> SearchVisitor<'a, 'ast> {
             false
         }
     }
-    
-    fn paths_match_with_qualification(&self, impl_path: &syn::Path, query_path: &syn::Path) -> bool {
-        eprintln!("Checking qualification match between {} and {}", quote::quote!(#impl_path), quote::quote!(#query_path));
-        
+
+    fn paths_match_with_qualification(
+        &self,
+        impl_path: &syn::Path,
+        query_path: &syn::Path,
+    ) -> bool {
+        eprintln!(
+            "Checking qualification match between {} and {}",
+            quote::quote!(#impl_path),
+            quote::quote!(#query_path)
+        );
+
         // Try qualifying the impl_path and see if it matches query_path
         let impl_candidates = self.try_qualify_path(impl_path);
-        eprintln!("  impl_candidates: {:?}", impl_candidates.iter().map(|p| quote::quote!(#p).to_string()).collect::<Vec<_>>());
+        eprintln!(
+            "  impl_candidates: {:?}",
+            impl_candidates
+                .iter()
+                .map(|p| quote::quote!(#p).to_string())
+                .collect::<Vec<_>>()
+        );
         for impl_candidate in &impl_candidates {
             if self.paths_equal_suffix(impl_candidate, query_path) {
-                eprintln!("  Found match: {} ~ {}", quote::quote!(#impl_candidate), quote::quote!(#query_path));
+                eprintln!(
+                    "  Found match: {} ~ {}",
+                    quote::quote!(#impl_candidate),
+                    quote::quote!(#query_path)
+                );
                 return true;
             }
         }
-        
+
         // Try qualifying the query_path and see if it matches impl_path
         let query_candidates = self.try_qualify_path(query_path);
-        eprintln!("  query_candidates: {:?}", query_candidates.iter().map(|p| quote::quote!(#p).to_string()).collect::<Vec<_>>());
+        eprintln!(
+            "  query_candidates: {:?}",
+            query_candidates
+                .iter()
+                .map(|p| quote::quote!(#p).to_string())
+                .collect::<Vec<_>>()
+        );
         for query_candidate in &query_candidates {
             if self.paths_equal_suffix(impl_path, query_candidate) {
-                eprintln!("  Found match: {} ~ {}", quote::quote!(#impl_path), quote::quote!(#query_candidate));
+                eprintln!(
+                    "  Found match: {} ~ {}",
+                    quote::quote!(#impl_path),
+                    quote::quote!(#query_candidate)
+                );
                 return true;
             }
         }
-        
+
         // Try suffix matching between all candidates
         for impl_candidate in &impl_candidates {
             for query_candidate in &query_candidates {
                 if self.paths_equal_suffix(impl_candidate, query_candidate) {
-                    eprintln!("  Found match between candidates: {} ~ {}", quote::quote!(#impl_candidate), quote::quote!(#query_candidate));
+                    eprintln!(
+                        "  Found match between candidates: {} ~ {}",
+                        quote::quote!(#impl_candidate),
+                        quote::quote!(#query_candidate)
+                    );
                     return true;
                 }
             }
         }
-        
+
         eprintln!("  No match found");
         false
     }
-    
+
     fn paths_equal_suffix(&self, path1: &syn::Path, path2: &syn::Path) -> bool {
         // Check if one path is a suffix of the other (allowing different qualification levels)
         let seg1: Vec<_> = path1.segments.iter().map(|s| &s.ident).collect();
         let seg2: Vec<_> = path2.segments.iter().map(|s| &s.ident).collect();
-        
+
         // If lengths are equal, do exact comparison
         if seg1.len() == seg2.len() {
             return seg1 == seg2;
         }
-        
+
         // Check if shorter path is a suffix of longer path
         let (shorter, longer) = if seg1.len() < seg2.len() {
             (&seg1[..], &seg2[..])
         } else {
             (&seg2[..], &seg1[..])
         };
-        
+
         longer.ends_with(shorter)
     }
 
@@ -380,14 +430,20 @@ impl<'a, 'ast> SearchVisitor<'a, 'ast> {
     }
 
     fn paths_equal(&self, path1: &syn::Path, path2: &syn::Path) -> bool {
-        path1.segments.len() == path2.segments.len() &&
-        path1.segments.iter()
-            .zip(path2.segments.iter())
-            .all(|(seg1, seg2)| seg1.ident == seg2.ident)
+        path1.segments.len() == path2.segments.len()
+            && path1
+                .segments
+                .iter()
+                .zip(path2.segments.iter())
+                .all(|(seg1, seg2)| seg1.ident == seg2.ident)
         // Note: We're ignoring generic arguments for now - could be enhanced
     }
 
-    fn trait_paths_match(&self, trait_path: &syn::Path, query_segments: &[&syn::PathSegment]) -> bool {
+    fn trait_paths_match(
+        &self,
+        trait_path: &syn::Path,
+        query_segments: &[&syn::PathSegment],
+    ) -> bool {
         // Convert query segments to a path for easier comparison
         let mut query_path = syn::Path {
             leading_colon: None,
@@ -396,13 +452,18 @@ impl<'a, 'ast> SearchVisitor<'a, 'ast> {
         for segment in query_segments {
             query_path.segments.push((*segment).clone());
         }
-        
+
         // Try qualification-aware matching
         self.paths_match_with_qualification(trait_path, &query_path)
     }
 
     fn path_matches(&self, item_ident: &'ast syn::Ident) -> bool {
-        let query_segments: Vec<_> = self.query.path_suffix.path.segments.iter()
+        let query_segments: Vec<_> = self
+            .query
+            .path_suffix
+            .path
+            .segments
+            .iter()
             .map(|seg| &seg.ident)
             .collect();
 
@@ -412,37 +473,75 @@ impl<'a, 'ast> SearchVisitor<'a, 'ast> {
         }
 
         // Build the current path from the stack + current item
-        let current_path: Vec<_> = self.stack.iter()
+        let current_path: Vec<_> = self
+            .stack
+            .iter()
             .map(Self::get_stack_entry_ident)
             .chain(std::iter::once(item_ident))
             .collect();
 
         // Check if the query path is a suffix of the current path
-        (current_path.len() >= query_segments.len()) &&
-        current_path.iter()
-            .skip(current_path.len() - query_segments.len())
-            .zip(query_segments.iter())
-            .all(|(current, query)| current == query)
+        (current_path.len() >= query_segments.len())
+            && current_path
+                .iter()
+                .skip(current_path.len() - query_segments.len())
+                .zip(query_segments.iter())
+                .all(|(current, query)| current == query)
+    }
+}
+
+pub(crate) fn get_item_ident(item: &syn::Item) -> Option<&syn::Ident> {
+    match item {
+        syn::Item::Fn(item_fn) => Some(&item_fn.sig.ident),
+        syn::Item::Struct(item_struct) => Some(&item_struct.ident),
+        syn::Item::Enum(item_enum) => Some(&item_enum.ident),
+        syn::Item::Trait(item_trait) => Some(&item_trait.ident),
+        syn::Item::Type(item_type) => Some(&item_type.ident),
+        syn::Item::Const(item_const) => Some(&item_const.ident),
+        syn::Item::Static(item_static) => Some(&item_static.ident),
+        syn::Item::Mod(item_mod) => Some(&item_mod.ident),
+        syn::Item::Union(item_union) => Some(&item_union.ident),
+        syn::Item::TraitAlias(item_trait_alias) => Some(&item_trait_alias.ident),
+        // Items without simple identifiers
+        syn::Item::Use(_)
+        | syn::Item::ExternCrate(_)
+        | syn::Item::ForeignMod(_)
+        | syn::Item::Impl(_)
+        | syn::Item::Macro(_)
+        | syn::Item::Verbatim(_)
+        | _ => None,
+    }
+}
+
+pub(crate) fn get_impl_item_ident(item: &syn::ImplItem) -> Option<&syn::Ident> {
+    match item{
+        syn::ImplItem::Const(impl_item_const) => Some(&impl_item_const.ident),
+        syn::ImplItem::Fn(impl_item_fn) => Some(&impl_item_fn.sig.ident),
+        syn::ImplItem::Type(impl_item_type) => Some(&impl_item_type.ident),
+        syn::ImplItem::Macro(_) | syn::ImplItem::Verbatim(_) => None,
+        _ => todo!(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use expect_test::{expect, Expect};
+    use expect_test::{Expect, expect};
 
     fn check(results: Vec<SearchResult>, expect: Expect) {
         // Create a lossless representation using the SearchResult display implementation
-        let result_strings: Vec<String> = results.iter().map(|result| {
-            result.to_string()
-        }).collect();
-        
+        let result_strings: Vec<String> = results.iter().map(|result| result.to_string()).collect();
+
         let output = if result_strings.is_empty() {
             "Found 0 items".to_string()
         } else {
-            format!("Found {} items:\n{}", result_strings.len(), result_strings.join("\n"))
+            format!(
+                "Found {} items:\n{}",
+                result_strings.len(),
+                result_strings.join("\n")
+            )
         };
-        
+
         expect.assert_eq(&output);
     }
 
@@ -453,7 +552,9 @@ mod tests {
     /// Helper function to create a Query from a string path
     fn make_query(path_str: &str) -> Query {
         let type_path: syn::TypePath = syn::parse_str(path_str).expect("Failed to parse TypePath");
-        Query { path_suffix: type_path }
+        Query {
+            path_suffix: type_path,
+        }
     }
 
     /// Helper function to parse Rust code into a syn::File
@@ -471,15 +572,15 @@ mod tests {
         let file = parse_code(code);
         let query = make_query("hello");
         let results = find(&file, &query);
-        
+
         // For now, since find() is todo!(), we expect an empty result
         // When implemented, this should find exactly one function
-        check(results, expect![[r#"
-            Found 1 items:
-            fn @ [2:12, 2:25)"#]]);
-        
-        // TODO: When find() is implemented, update this test to expect:
-        // "Found 1 items:\nfn @ [line:col, line:col)"
+        check(
+            results,
+            expect![[r#"
+                Found 1 items:
+                fn hello @ [2:12, 2:25)"#]],
+        );
     }
 
     #[test]
@@ -494,10 +595,13 @@ mod tests {
         let file = parse_code(code);
         let query = make_query("MyStruct");
         let results = find(&file, &query);
-        
-        check(results, expect![[r#"
-            Found 1 items:
-            struct @ [3:12, 5:13)"#]]);
+
+        check(
+            results,
+            expect![[r#"
+                Found 1 items:
+                struct MyStruct @ [3:12, 5:13)"#]],
+        );
     }
 
     #[test]
@@ -514,10 +618,13 @@ mod tests {
         let file = parse_code(code);
         let query = make_query("outer::inner::target_fn");
         let results = find(&file, &query);
-        
-        check(results, expect![[r#"
-            Found 1 items:
-            mod @ [2:12, 8:13) -> mod @ [4:16, 7:17) -> fn @ [5:20, 5:37)"#]]);
+
+        check(
+            results,
+            expect![[r#"
+                Found 1 items:
+                mod outer @ [2:12, 8:13) -> mod inner @ [4:16, 7:17) -> fn target_fn @ [5:20, 5:37)"#]],
+        );
     }
 
     #[test]
@@ -534,12 +641,15 @@ mod tests {
         let file = parse_code(code);
         let query = make_query("test");
         let results = find(&file, &query);
-        
-        check(results, expect![[r#"
-            Found 3 items:
-            fn @ [2:12, 2:24)
-            mod @ [3:12, 5:13) -> fn @ [4:16, 4:28)
-            mod @ [6:12, 8:13) -> fn @ [7:16, 7:28)"#]]);
+
+        check(
+            results,
+            expect![[r#"
+                Found 3 items:
+                fn test @ [2:12, 2:24)
+                mod module1 @ [3:12, 5:13) -> fn test @ [4:16, 4:28)
+                mod module2 @ [6:12, 8:13) -> fn test @ [7:16, 7:28)"#]],
+        );
     }
 
     #[test]
@@ -554,7 +664,7 @@ mod tests {
         let file = parse_code(code);
         let query = make_query("nonexistent");
         let results = find(&file, &query);
-        
+
         check(results, expect!["Found 0 items"]);
         // This should remain 0 even when implemented
     }
@@ -572,10 +682,13 @@ mod tests {
         let file = parse_code(code);
         let query = make_query("Color");
         let results = find(&file, &query);
-        
-        check(results, expect![[r#"
-            Found 1 items:
-            enum @ [2:12, 6:13)"#]]);
+
+        check(
+            results,
+            expect![[r#"
+                Found 1 items:
+                enum Color @ [2:12, 6:13)"#]],
+        );
     }
 
     #[test]
@@ -592,10 +705,13 @@ mod tests {
         let file = parse_code(code);
         let query = make_query("MyTrait");
         let results = find(&file, &query);
-        
-        check(results, expect![[r#"
-            Found 1 items:
-            trait @ [2:12, 4:13)"#]]);
+
+        check(
+            results,
+            expect![[r#"
+                Found 1 items:
+                trait MyTrait @ [2:12, 4:13)"#]],
+        );
     }
 
     #[test]
@@ -608,10 +724,13 @@ mod tests {
         let file = parse_code(code);
         let query = make_query("MAX_SIZE");
         let results = find(&file, &query);
-        
-        check(results, expect![[r#"
-            Found 1 items:
-            const @ [2:12, 2:40)"#]]);
+
+        check(
+            results,
+            expect![[r#"
+                Found 1 items:
+                const MAX_SIZE @ [2:12, 2:40)"#]],
+        );
     }
 
     #[test]
@@ -630,10 +749,13 @@ mod tests {
         let file = parse_code(code);
         let query = make_query("string_helpers::trim_whitespace");
         let results = find(&file, &query);
-        
-        check(results, expect![[r#"
-            Found 1 items:
-            mod @ [2:12, 10:13) -> mod @ [3:16, 6:17) -> fn @ [4:20, 4:43)"#]]);
+
+        check(
+            results,
+            expect![[r#"
+                Found 1 items:
+                mod utils @ [2:12, 10:13) -> mod string_helpers @ [3:16, 6:17) -> fn trim_whitespace @ [4:20, 4:43)"#]],
+        );
     }
 
     #[test]
@@ -645,10 +767,13 @@ mod tests {
         let file = parse_code(code);
         let query = make_query("ResultType");
         let results = find(&file, &query);
-        
-        check(results, expect![[r#"
-            Found 1 items:
-            type @ [2:12, 2:71)"#]]);
+
+        check(
+            results,
+            expect![[r#"
+                Found 1 items:
+                type ResultType @ [2:12, 2:71)"#]],
+        );
     }
 
     #[test]
@@ -657,7 +782,7 @@ mod tests {
         let file = parse_code(code);
         let query = make_query("anything");
         let results = find(&file, &query);
-        
+
         check(results, expect!["Found 0 items"]);
         // This should remain 0 even when implemented
     }
@@ -678,10 +803,13 @@ mod tests {
         let file = parse_code(code);
         let query = make_query("level1::level2::level3::level4::deeply_nested");
         let results = find(&file, &query);
-        
-        check(results, expect![[r#"
-            Found 1 items:
-            mod @ [2:12, 10:13) -> mod @ [3:16, 9:17) -> mod @ [4:20, 8:21) -> mod @ [5:24, 7:25) -> fn @ [6:28, 6:49)"#]]);
+
+        check(
+            results,
+            expect![[r#"
+                Found 1 items:
+                mod level1 @ [2:12, 10:13) -> mod level2 @ [3:16, 9:17) -> mod level3 @ [4:20, 8:21) -> mod level4 @ [5:24, 7:25) -> fn deeply_nested @ [6:28, 6:49)"#]],
+        );
     }
 
     #[test]
@@ -694,10 +822,13 @@ mod tests {
         let file = parse_code(code);
         let query = make_query("MyFunction");
         let results = find(&file, &query);
-        
-        check(results, expect![[r#"
-            Found 1 items:
-            fn @ [3:12, 3:30)"#]]);
+
+        check(
+            results,
+            expect![[r#"
+                Found 1 items:
+                fn MyFunction @ [3:12, 3:30)"#]],
+        );
     }
 
     #[test]
@@ -721,29 +852,38 @@ mod tests {
             fn standalone_fn() {}
         "#;
         let file = parse_code(code);
-        
+
         // Try to find the associated function in the impl block
         let query = make_query("MyStruct::new");
         let results = find(&file, &query);
-        
+
         // Should find the new function in the MyStruct impl block
-        check(results, expect![[r#"
-            Found 1 items:
-            impl MyStruct @ [6:12, 14:13) -> fn @ [7:16, 9:17)"#]]);
-        
+        check(
+            results,
+            expect![[r#"
+                Found 1 items:
+                impl MyStruct @ [6:12, 14:13) -> fn new @ [7:16, 9:17)"#]],
+        );
+
         // Also try searching for just "new" - this should find the function
         let query_simple = make_query("new");
         let results_simple = find(&file, &query_simple);
-        check(results_simple, expect![[r#"
-            Found 1 items:
-            impl MyStruct @ [6:12, 14:13) -> fn @ [7:16, 9:17)"#]]);
-        
+        check(
+            results_simple,
+            expect![[r#"
+                Found 1 items:
+                impl MyStruct @ [6:12, 14:13) -> fn new @ [7:16, 9:17)"#]],
+        );
+
         // Test finding the method as well
         let query_method = make_query("MyStruct::method");
         let results_method = find(&file, &query_method);
-        check(results_method, expect![[r#"
-            Found 1 items:
-            impl MyStruct @ [6:12, 14:13) -> fn @ [11:16, 13:17)"#]]);
+        check(
+            results_method,
+            expect![[r#"
+                Found 1 items:
+                impl MyStruct @ [6:12, 14:13) -> fn method @ [11:16, 13:17)"#]],
+        );
     }
 
     #[test]
@@ -771,22 +911,28 @@ mod tests {
             }
         "#;
         let file = parse_code(code);
-        
+
         // Try to find the fmt function in the Display trait impl
         let query = make_query("<MyStruct as Display>::fmt");
         let results = find(&file, &query);
-        
+
         // Should find the fmt function in the Display trait impl block
-        check(results, expect![[r#"
-            Found 1 items:
-            impl Display for MyStruct @ [10:12, 14:13) -> fn @ [11:16, 13:17)"#]]);
-        
+        check(
+            results,
+            expect![[r#"
+                Found 1 items:
+                impl Display for MyStruct @ [10:12, 14:13) -> fn fmt @ [11:16, 13:17)"#]],
+        );
+
         // Try to find the fmt function in the std::fmt::Debug trait impl
         let query_debug = make_query("<MyStruct as std::fmt::Debug>::fmt");
         let results_debug = find(&file, &query_debug);
-        check(results_debug, expect![[r#"
-            Found 1 items:
-            impl std::fmt::Debug for MyStruct @ [16:12, 20:13) -> fn @ [17:16, 19:17)"#]]);
+        check(
+            results_debug,
+            expect![[r#"
+                Found 1 items:
+                impl std::fmt::Debug for MyStruct @ [16:12, 20:13) -> fn fmt @ [17:16, 19:17)"#]],
+        );
     }
 
     #[test]
@@ -821,14 +967,17 @@ mod tests {
             }
         "#;
         let file = parse_code(code);
-        
+
         // Should only find the fmt in MyStruct's Display impl, not OtherStruct's Debug impl
         let query = make_query("<MyStruct as Display>::fmt");
         let results = find(&file, &query);
-        
-        check(results, expect![[r#"
-            Found 1 items:
-            impl Display for MyStruct @ [13:12, 17:13) -> fn @ [14:16, 16:17)"#]]);
+
+        check(
+            results,
+            expect![[r#"
+                Found 1 items:
+                impl Display for MyStruct @ [13:12, 17:13) -> fn fmt @ [14:16, 16:17)"#]],
+        );
     }
 
     #[test]
@@ -836,22 +985,22 @@ mod tests {
         // Test how Results with context should be formatted
         let mod_item: syn::ItemMod = syn::parse_quote! { mod outer {} };
         let fn_item: syn::Item = syn::parse_quote! { fn target() {} };
-        
+
         let result_no_context = SearchResult {
             context: vec![],
             found_item: FoundItem::Item(&fn_item),
         };
-        
+
         let result_with_context = SearchResult {
-            context: vec![
-                StackEntry::Module(&mod_item),
-                StackEntry::Module(&mod_item),
-            ],
+            context: vec![StackEntry::Module(&mod_item), StackEntry::Module(&mod_item)],
             found_item: FoundItem::Item(&fn_item),
         };
-        
-        check_string(&result_no_context.to_string(), expect!["fn @ [1:0, 1:0)"]);
-        check_string(&result_with_context.to_string(), expect!["mod @ [1:0, 1:0) -> mod @ [1:0, 1:0) -> fn @ [1:0, 1:0)"]);
+
+        check_string(&result_no_context.to_string(), expect!["fn target @ [1:0, 1:0)"]);
+        check_string(
+            &result_with_context.to_string(),
+            expect!["mod outer @ [1:0, 1:0) -> mod outer @ [1:0, 1:0) -> fn target @ [1:0, 1:0)"],
+        );
     }
 
     #[test]
@@ -869,15 +1018,18 @@ mod tests {
             }
         "#;
         let file = parse_code(code);
-        
+
         // Query with fully qualified trait path should match impl with short path
         let query = make_query("<MyStruct as std::fmt::Display>::fmt");
         let results = find(&file, &query);
-        
+
         // This should find the fmt function but currently doesn't due to path mismatch
-        check(results, expect![[r#"
-            Found 1 items:
-            impl Display for MyStruct @ [6:12, 10:13) -> fn @ [7:16, 9:17)"#]]);
+        check(
+            results,
+            expect![[r#"
+                Found 1 items:
+                impl Display for MyStruct @ [6:12, 10:13) -> fn fmt @ [7:16, 9:17)"#]],
+        );
     }
 
     #[test]
@@ -893,15 +1045,18 @@ mod tests {
             }
         "#;
         let file = parse_code(code);
-        
+
         // Query with short trait path should match impl with fully qualified path
         let query = make_query("<MyStruct as Display>::fmt");
         let results = find(&file, &query);
-        
+
         // This should find the fmt function but currently doesn't due to path mismatch
-        check(results, expect![[r#"
-            Found 1 items:
-            impl std::fmt::Display for MyStruct @ [4:12, 8:13) -> fn @ [5:16, 7:17)"#]]);
+        check(
+            results,
+            expect![[r#"
+                Found 1 items:
+                impl std::fmt::Display for MyStruct @ [4:12, 8:13) -> fn fmt @ [5:16, 7:17)"#]],
+        );
     }
 
     #[test]
@@ -919,15 +1074,18 @@ mod tests {
             }
         "#;
         let file = parse_code(code);
-        
+
         // Query with qualified type should match impl with unqualified type
         let query = make_query("<mymod::MyStruct as std::fmt::Display>::fmt");
         let results = find(&file, &query);
-        
+
         // This should find the fmt function but currently doesn't due to type path mismatch
-        check(results, expect![[r#"
-            Found 1 items:
-            mod @ [2:12, 10:13) -> impl std::fmt::Display for MyStruct @ [5:16, 9:17) -> fn @ [6:20, 8:21)"#]]);
+        check(
+            results,
+            expect![[r#"
+                Found 1 items:
+                mod mymod @ [2:12, 10:13) -> impl std::fmt::Display for MyStruct @ [5:16, 9:17) -> fn fmt @ [6:20, 8:21)"#]],
+        );
     }
 
     #[test]
@@ -947,15 +1105,18 @@ mod tests {
             }
         "#;
         let file = parse_code(code);
-        
+
         // Query with fully qualified paths should match impl with mixed qualification
         let query = make_query("<types::MyStruct as std::fmt::Display>::fmt");
         let results = find(&file, &query);
-        
+
         // This should find the fmt function but currently doesn't due to multiple path mismatches
-        check(results, expect![[r#"
-            Found 1 items:
-            mod @ [4:12, 12:13) -> impl Display for MyStruct @ [7:16, 11:17) -> fn @ [8:20, 10:21)"#]]);
+        check(
+            results,
+            expect![[r#"
+                Found 1 items:
+                mod types @ [4:12, 12:13) -> impl Display for MyStruct @ [7:16, 11:17) -> fn fmt @ [8:20, 10:21)"#]],
+        );
     }
 
     #[test]
@@ -980,20 +1141,26 @@ mod tests {
             }
         "#;
         let file = parse_code(code);
-        
+
         // Query with fully qualified path should match impl with use-shortened path
         let query1 = make_query("<MyStruct as std::fmt::Display>::fmt");
         let results1 = find(&file, &query1);
-        check(results1, expect![[r#"
-            Found 1 items:
-            impl fmt::Display for MyStruct @ [7:12, 11:13) -> fn @ [8:16, 10:17)"#]]);
-        
+        check(
+            results1,
+            expect![[r#"
+                Found 1 items:
+                impl fmt::Display for MyStruct @ [7:12, 11:13) -> fn fmt @ [8:16, 10:17)"#]],
+        );
+
         // Query with alias should work for method
         let query2 = make_query("get_map");
         let results2 = find(&file, &query2);
-        check(results2, expect![[r#"
-            Found 1 items:
-            impl MyStruct @ [13:12, 17:13) -> fn @ [14:16, 16:17)"#]]);
+        check(
+            results2,
+            expect![[r#"
+                Found 1 items:
+                impl MyStruct @ [13:12, 17:13) -> fn get_map @ [14:16, 16:17)"#]],
+        );
     }
 
     #[test]
@@ -1022,15 +1189,18 @@ mod tests {
             }
         "#;
         let file = parse_code(code);
-        
-        // This query should NOT match the impl in module_b because the 
+
+        // This query should NOT match the impl in module_b because the
         // "use std::fmt::Display" from module_a should not be in scope in module_b
         let query = make_query("<module_b::OtherStruct as std::fmt::Display>::fmt");
         let results = find(&file, &query);
-        
+
         // This should find 0 items because Display is not in scope in module_b
         // But due to the bug, it will incorrectly find 1 item
-        check(results, expect![[r#"
-            Found 0 items"#]]);
+        check(
+            results,
+            expect![[r#"
+            Found 0 items"#]],
+        );
     }
 }

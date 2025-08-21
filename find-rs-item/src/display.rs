@@ -1,6 +1,6 @@
-use syn::spanned::Spanned;
+use crate::{FoundItem, SearchResult, StackEntry, get_impl_item_ident, get_item_ident};
 use std::fmt;
-use crate::{StackEntry, SearchResult, FoundItem};
+use syn::spanned::Spanned;
 
 /// Format a syn impl block with its trait/type information and span.
 /// Returns strings like "impl @ [2:8, 4:9)" for inherent impls or
@@ -8,7 +8,7 @@ use crate::{StackEntry, SearchResult, FoundItem};
 fn format_impl_block_with_span(item_impl: &syn::ItemImpl) -> String {
     let span = item_impl.span();
     let span_str = format_span(span);
-    
+
     let impl_description = if let Some((_, trait_path, _)) = &item_impl.trait_ {
         // This is a trait impl
         let trait_name = format_path(trait_path);
@@ -19,7 +19,6 @@ fn format_impl_block_with_span(item_impl: &syn::ItemImpl) -> String {
         let self_type = format_type(&item_impl.self_ty);
         format!("impl {}", self_type)
     };
-    
     format!("{} @ {}", impl_description, span_str)
 }
 
@@ -41,7 +40,11 @@ fn format_impl_item_with_span(impl_item: &syn::ImplItem) -> String {
     let item_type = get_impl_item_type_name(impl_item);
     let span = impl_item.span();
     let span_str = format_span(span);
-    format!("{} @ {}", item_type, span_str)
+    if let Some(id) = get_impl_item_ident(impl_item) {
+        format!("{} {} @ {}", item_type, id, span_str)
+    } else {
+        format!("{} @ {}", item_type, span_str)
+    }
 }
 
 /// Get the type name of a syn::ImplItem as a string.
@@ -63,7 +66,11 @@ fn format_item_with_span(item: &syn::Item) -> String {
     let item_type = get_item_type_name(item);
     let span = item.span();
     let span_str = format_span(span);
-    format!("{} @ {}", item_type, span_str)
+    if let Some(id) = get_item_ident(item) {
+        format!("{} {} @ {}", item_type, id, span_str)
+    } else {
+        format!("{} @ {}", item_type, span_str)
+    }
 }
 
 /// Get the type name of a syn::Item as a string.
@@ -94,13 +101,10 @@ fn get_item_type_name(item: &syn::Item) -> &'static str {
 fn format_span(span: proc_macro2::Span) -> String {
     let start = span.start();
     let end = span.end();
-    
+
     format!(
         "[{}:{}, {}:{})",
-        start.line,
-        start.column,
-        end.line,
-        end.column
+        start.line, start.column, end.line, end.column
     )
 }
 
@@ -128,13 +132,12 @@ impl<'ast> fmt::Display for SearchResult<'ast> {
             FoundItem::Item(item) => format_item_with_span(item),
             FoundItem::ImplItem(impl_item) => format_impl_item_with_span(impl_item),
         };
-        
+
         if self.context.is_empty() {
             write!(f, "{}", item_display)
         } else {
-            let context_parts: Vec<String> = self.context.iter()
-                .map(|entry| entry.to_string())
-                .collect();
+            let context_parts: Vec<String> =
+                self.context.iter().map(|entry| entry.to_string()).collect();
             write!(f, "{} -> {}", context_parts.join(" -> "), item_display)
         }
     }
@@ -143,8 +146,8 @@ impl<'ast> fmt::Display for SearchResult<'ast> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use expect_test::{Expect, expect};
     use syn::parse_quote;
-    use expect_test::{expect, Expect};
 
     fn check(actual: &str, expect: Expect) {
         expect.assert_eq(actual);
@@ -187,26 +190,26 @@ mod tests {
     fn test_format_item_with_span() {
         let item: syn::Item = parse_quote! { fn test() {} };
         let result = format_item_with_span(&item);
-        
+
         // The result should start with "fn @ [" and contain the expected format
         // Since spans from parse_quote! have predictable locations, we can test the format
-        check(&result, expect!["fn @ [1:0, 1:0)"]);
+        check(&result, expect!["fn test @ [1:0, 1:0)"]);
     }
 
     #[test]
     fn test_format_item_with_span_struct() {
         let item: syn::Item = parse_quote! { struct Test {} };
         let result = format_item_with_span(&item);
-        
-        check(&result, expect!["struct @ [1:0, 1:0)"]);
+
+        check(&result, expect!["struct Test @ [1:0, 1:0)"]);
     }
 
     #[test]
     fn test_format_item_with_span_enum() {
         let item: syn::Item = parse_quote! { enum Color { Red, Green, Blue } };
         let result = format_item_with_span(&item);
-        
-        check(&result, expect!["enum @ [1:0, 1:0)"]);
+
+        check(&result, expect!["enum Color @ [1:0, 1:0)"]);
     }
 
     #[test]
@@ -215,7 +218,7 @@ mod tests {
         let item: syn::Item = parse_quote! { struct Test {} };
         let span = item.span();
         let formatted = format_span(span);
-        
+
         // Should follow the pattern [line:column, line:column)
         check(&formatted, expect!["[1:0, 1:0)"]);
     }
@@ -223,14 +226,14 @@ mod tests {
     #[test]
     fn test_format_span_multiline() {
         // Test with a multiline item
-        let item: syn::Item = parse_quote! { 
+        let item: syn::Item = parse_quote! {
             struct Test {
                 field: i32,
             }
         };
         let span = item.span();
         let formatted = format_span(span);
-        
+
         // This should span multiple lines
         check(&formatted, expect!["[1:0, 1:0)"]);
     }
@@ -239,7 +242,7 @@ mod tests {
     fn test_stack_entry_display() {
         let mod_item: syn::ItemMod = parse_quote! { mod test {} };
         let entry = StackEntry::Module(&mod_item);
-        check(&entry.to_string(), expect!["mod @ [1:0, 1:0)"]);
+        check(&entry.to_string(), expect!["mod test @ [1:0, 1:0)"]);
     }
 
     #[test]
@@ -249,21 +252,21 @@ mod tests {
             context: vec![],
             found_item: FoundItem::Item(&item),
         };
-        check(&result.to_string(), expect!["struct @ [1:0, 1:0)"]);
+        check(&result.to_string(), expect!["struct MyStruct @ [1:0, 1:0)"]);
     }
 
     #[test]
     fn test_result_display_with_context() {
         let mod_item: syn::ItemMod = parse_quote! { mod outer {} };
         let fn_item: syn::Item = parse_quote! { fn target() {} };
-        
+
         let result = SearchResult {
-            context: vec![
-                StackEntry::Module(&mod_item),
-                StackEntry::Module(&mod_item),
-            ],
+            context: vec![StackEntry::Module(&mod_item), StackEntry::Module(&mod_item)],
             found_item: FoundItem::Item(&fn_item),
         };
-        check(&result.to_string(), expect!["mod @ [1:0, 1:0) -> mod @ [1:0, 1:0) -> fn @ [1:0, 1:0)"]);
+        check(
+            &result.to_string(),
+            expect!["mod outer @ [1:0, 1:0) -> mod outer @ [1:0, 1:0) -> fn target @ [1:0, 1:0)"],
+        );
     }
 }
