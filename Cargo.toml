@@ -1,0 +1,19 @@
+[workspace]
+
+resolver = "2"
+
+members = [
+    "find-rs-item"
+]
+
+[profile.release]
+debug = true # debug symbols
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+syn = {version = "2.0.106", features = ["full", "visit"]}
+expect-test = "1.5.1"
+proc-macro2 = {version = "1.0.101", features = ["span-locations"]}

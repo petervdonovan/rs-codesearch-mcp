@@ -1,0 +1,9 @@
+[package]
+name = "find-rs-item"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+syn.workspace = true
+expect-test.workspace = true
+proc-macro2.workspace = true
