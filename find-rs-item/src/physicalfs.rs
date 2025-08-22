@@ -1,0 +1,145 @@
+use std::cell::Cell;
+use std::process::Command;
+
+use crate::fs::{FsState, InMemoryWorkspace, Workspace};
+
+/// Physical workspace backed by actual filesystem, with in-memory caching.
+pub struct PhysicalWorkspace<'repo, 'request> {
+    repo_root: std::path::PathBuf,
+    cache: Cell<InMemoryWorkspace<'repo, 'request>>,
+}
+
+impl<'repo> PhysicalWorkspace<'repo, 'static> {
+    /// Create a new physical workspace rooted at the given directory.
+    pub fn new(repo_root: std::path::PathBuf) -> Self {
+        Self { repo_root, cache: Default::default() }
+    }
+}
+
+impl<'repo, 'request> PhysicalWorkspace<'repo, 'request> {
+    /// Execute a function with a nested request scope, preserving repository-level cache.
+    /// Returns both the updated workspace and the function result.
+    pub fn handle_request<'subrequest, F: FnOnce(&PhysicalWorkspace<'repo, 'subrequest>) -> T, T>(self, f: F) -> (Self, T) {
+        let nested = PhysicalWorkspace {
+            repo_root: self.repo_root,
+            cache: Cell::new(InMemoryWorkspace { 
+                current_state: FsState::default(), 
+                cached_files: self.cache.take().cached_files 
+            })
+        };
+        let t = f(&nested);
+        (PhysicalWorkspace {
+            repo_root: nested.repo_root,
+            cache: Cell::new(InMemoryWorkspace { 
+                current_state: self.cache.take().current_state, 
+                cached_files: nested.cache.take().cached_files 
+            })
+        }, t)
+    }
+
+    /// Get tracked files using git ls-files command
+    fn get_tracked_files(&self) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
+        let output = Command::new("git")
+            .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+            .current_dir(&self.repo_root)
+            .output()?;
+            
+        if !output.status.success() {
+            return Err(std::io::Error::other("git ls-files command failed"));
+        }
+        
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let files = stdout
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+            
+        Ok(files)
+    }
+
+    /// Get tracked files at a specific git ref using git ls-tree
+    fn get_tracked_files_at_ref(&self, git_ref: &str) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
+        let output = Command::new("git")
+            .args(["ls-tree", "-r", "--name-only", git_ref])
+            .current_dir(&self.repo_root)
+            .output()?;
+            
+        if !output.status.success() {
+            return Err(std::io::Error::other(format!("git ls-tree command failed for ref: {}", git_ref)));
+        }
+        
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let files = stdout
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+            
+        Ok(files)
+    }
+
+    /// Read file content from disk
+    fn read_file_content(&self, path: &std::path::Path) -> Result<String, std::io::Error> {
+        let full_path = self.repo_root.join(path);
+        std::fs::read_to_string(full_path)
+    }
+
+    /// Read file content at a specific git ref using git show
+    fn read_file_content_at_ref(&self, git_ref: &str, path: &std::path::Path) -> Result<String, std::io::Error> {
+        let path_str = path.to_string_lossy();
+        let git_path = format!("{}:{}", git_ref, path_str);
+        
+        let output = Command::new("git")
+            .args(["show", &git_path])
+            .current_dir(&self.repo_root)
+            .output()?;
+            
+        if !output.status.success() {
+            return Err(std::io::Error::other(format!("git show command failed for {}:{}", git_ref, path_str)));
+        }
+        
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }
+}
+
+impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace<'repo, 'request> {
+    fn tracked_files_at_ref(&self, arena: &'repo bumpalo::Bump, git_ref: &str) -> &'repo [std::path::PathBuf] {
+        let tracked_files = self.get_tracked_files_at_ref(git_ref).unwrap_or_default();
+        arena.alloc_slice_fill_iter(tracked_files)
+    }
+
+    fn file_contents_at_ref(&self, arena: &'repo bumpalo::Bump, git_ref: &str, path: &std::path::Path) -> &'repo str {
+        let content = self.read_file_content_at_ref(git_ref, path).unwrap_or_default();
+        arena.alloc_str(&content)
+    }
+
+    fn tracked_files_in_worktree(&self, arena: &'request bumpalo::Bump) -> &'request [std::path::PathBuf] {
+        let tracked_files = self.get_tracked_files().unwrap_or_default();
+        arena.alloc_slice_fill_iter(tracked_files)
+    }
+
+    fn file_contents_in_worktree(&self, arena: &'request bumpalo::Bump, path: &std::path::Path) -> &'request str {
+        let content = self.read_file_content(path).unwrap_or_default();
+        arena.alloc_str(&content)
+    }
+}
+
+// Also implement the trait for references to enable use with handle_request
+impl<'repo: 'request, 'request> Workspace<'repo, 'request> for &PhysicalWorkspace<'repo, 'request> {
+    fn tracked_files_at_ref(&self, arena: &'repo bumpalo::Bump, git_ref: &str) -> &'repo [std::path::PathBuf] {
+        (*self).tracked_files_at_ref(arena, git_ref)
+    }
+
+    fn file_contents_at_ref(&self, arena: &'repo bumpalo::Bump, git_ref: &str, path: &std::path::Path) -> &'repo str {
+        (*self).file_contents_at_ref(arena, git_ref, path)
+    }
+
+    fn tracked_files_in_worktree(&self, arena: &'request bumpalo::Bump) -> &'request [std::path::PathBuf] {
+        (*self).tracked_files_in_worktree(arena)
+    }
+
+    fn file_contents_in_worktree(&self, arena: &'request bumpalo::Bump, path: &std::path::Path) -> &'request str {
+        (*self).file_contents_in_worktree(arena, path)
+    }
+}

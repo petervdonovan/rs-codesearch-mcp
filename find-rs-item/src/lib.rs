@@ -2,6 +2,7 @@ use syn::visit::Visit;
 
 mod display;
 pub mod fs;
+pub mod physicalfs;
 
 /// Find all items with paths matching the given query.
 pub fn find<'ast>(f: &'ast syn::File, query: &Query) -> Vec<SearchResult<'ast>> {
@@ -28,6 +29,16 @@ pub fn find_with_context<'ast>(f: &'ast syn::File, query: &Query, initial_contex
 pub struct Query {
     /// Must be a TypePath; angle-bracketed or parenthesized generic arguments are ignored.
     path_suffix: syn::TypePath,
+}
+
+impl Query {
+    /// Create a new Query from a TypePath string.
+    pub fn new(path_str: &str) -> Result<Self, syn::Error> {
+        let type_path: syn::TypePath = syn::parse_str(path_str)?;
+        Ok(Query {
+            path_suffix: type_path,
+        })
+    }
 }
 
 pub struct SearchResult<'ast> {

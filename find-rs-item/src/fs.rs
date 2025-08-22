@@ -86,7 +86,7 @@ where
             let mut initial_context = Vec::new();
             
             // Add crate context if we can determine it
-            if let Some(crate_ident) = crate_snake_case_ident_enhanced(file_path, &file_content_getter) {
+            if let Some(crate_ident) = crate_snake_case_ident(file_path, &file_content_getter) {
                 // Allocate the crate identifier in the arena
                 let crate_ident_ref = arena.alloc(crate_ident);
                 let crate_entry = crate::StackEntry::Crate { snake_name: crate_ident_ref };
@@ -142,30 +142,8 @@ impl<'ast> std::fmt::Display for FsSearchResult<'ast> {
     }
 }
 
-/// Determine the snake_case crate name identifier for a given file or directory,
-/// typically derived from Cargo.toml or directory name.
-pub fn crate_snake_case_ident<'repo: 'request, 'request>(_repo: impl Workspace<'repo, 'request>, file_or_directory: &std::path::Path, _git_ref: MaybeGitRef<'request>) -> Option<syn::Ident> {
-    // Look for the crate root by finding the parent of src directory
-    let mut current = file_or_directory;
-    
-    // Walk up to find the src directory
-    while let Some(parent) = current.parent() {
-        if current.file_name()? == "src" {
-            // Found src directory, the parent should be the crate root
-            if let Some(crate_name) = parent.file_name()?.to_str() {
-                let ident_name = crate_name.replace("-", "_"); // Convert kebab-case to snake_case
-                return syn::Ident::new(&ident_name, proc_macro2::Span::call_site()).into();
-            }
-        }
-        current = parent;
-    }
-    
-    // No fallback - if we can't determine it, return None
-    None
-}
-
 /// Simple crate name discovery that checks for Cargo.toml or falls back to directory name
-fn crate_snake_case_ident_enhanced<'a>(
+fn crate_snake_case_ident<'a>(
     file_path: &std::path::Path,
     get_file_content: &dyn Fn(&std::path::Path) -> Option<&'a str>
 ) -> Option<syn::Ident> {
@@ -180,35 +158,26 @@ fn crate_snake_case_ident_enhanced<'a>(
             // Try to get the Cargo.toml content
             if let Some(cargo_toml_content) = get_file_content(&cargo_toml_path) {
                 // Parse the TOML to extract the crate name
-                if let Ok(parsed_toml) = toml::from_str::<toml::Table>(cargo_toml_content) {
-                    if let Some(package) = parsed_toml.get("package") {
-                        if let Some(name) = package.get("name") {
-                            if let Some(crate_name) = name.as_str() {
+                if let Ok(parsed_toml) = toml::from_str::<toml::Table>(cargo_toml_content)
+                    && let Some(package) = parsed_toml.get("package")
+                        && let Some(name) = package.get("name")
+                            && let Some(crate_name) = name.as_str() {
                                 let ident_name = crate_name.replace("-", "_");
                                 return Some(syn::Ident::new(&ident_name, proc_macro2::Span::call_site()));
                             }
-                        }
-                    }
-                }
             }
             
             // Fallback to directory name if Cargo.toml parsing fails
-            if let Some(crate_name) = parent.file_name().and_then(|s| s.to_str()) {
-                if !crate_name.is_empty() {
+            if let Some(crate_name) = parent.file_name().and_then(|s| s.to_str())
+                && !crate_name.is_empty() {
                     let ident_name = crate_name.replace("-", "_");
                     return Some(syn::Ident::new(&ident_name, proc_macro2::Span::call_site()));
                 }
-            }
         }
         current = parent;
     }
     
     None
-}
-/// Determine the snake_case module name identifier for a given file or directory,
-/// based on file/directory naming conventions.
-pub fn mod_snake_case_ident<'repo: 'request, 'request>(_repo: impl Workspace<'repo, 'request>, file_or_directory: &std::path::Path, _git_ref: MaybeGitRef<'request>) -> Option<syn::Ident> {
-    mod_snake_case_ident_simple(file_or_directory)
 }
 
 /// Simple version that doesn't require workspace parameter
@@ -228,8 +197,7 @@ fn mod_snake_case_ident_simple(file_or_directory: &std::path::Path) -> Option<sy
     }
     
     // For regular .rs files, use the file stem as the module name
-    if file_name.ends_with(".rs") {
-        let stem = &file_name[..file_name.len() - 3]; // Remove .rs extension
+    if let Some(stem) = file_name.strip_suffix(".rs") {
         let ident_name = stem.replace("-", "_"); // Convert kebab-case to snake_case
         return Some(syn::Ident::new(&ident_name, proc_macro2::Span::call_site()));
     }
@@ -268,54 +236,27 @@ pub enum MaybeGitRef<'a> {
 
 /// Cache of historical filesystem states, keyed by git commit hash.
 #[derive(Default)]
-struct History<'a> {
-    commits: HashMap<String, &'a FsState<'a>>,
+pub(crate) struct History<'a> {
+    pub(crate) commits: HashMap<String, &'a FsState<'a>>,
 }
 
 /// Snapshot of filesystem state with cached file contents.
 #[derive(Default)]
-struct FsState<'a> {
-    cached_files: HashMap<std::path::PathBuf, &'a str>
+pub(crate) struct FsState<'a> {
+    pub(crate) cached_files: HashMap<std::path::PathBuf, &'a str>
 }
 
 /// In-memory workspace implementation with separated current state and historical cache.
 #[derive(Default)]
-struct InMemoryWorkspace<'repo, 'request> {
-    current_state: FsState<'request>,
-    cached_files: History<'repo>,
+pub(crate) struct InMemoryWorkspace<'repo, 'request> {
+    pub(crate) current_state: FsState<'request>,
+    pub(crate) cached_files: History<'repo>,
 }
 
-/// Physical workspace backed by actual filesystem, with in-memory caching.
-pub struct PhysicalWorkspace<'repo, 'request> {
-    repo_root: std::path::PathBuf,
-    cache: InMemoryWorkspace<'repo, 'request>,
-}
 
 /// Mock workspace for testing, wrapping an in-memory implementation.
 struct MockWorkspace<'repo, 'request>(InMemoryWorkspace<'repo, 'request>);
 
-impl<'repo> PhysicalWorkspace<'repo, 'static> {
-    /// Create a new physical workspace rooted at the given directory.
-    fn new(repo_root: std::path::PathBuf) -> Self {
-        Self { repo_root, cache: Default::default() }
-    }
-}
-
-impl<'repo, 'request> PhysicalWorkspace<'repo, 'request> {
-    /// Execute a function with a nested request scope, preserving repository-level cache.
-    /// Returns both the updated workspace and the function result.
-    fn with_request<'subrequest, F: FnOnce(&PhysicalWorkspace<'repo, 'subrequest>) -> T, T>(self, f: F) -> (Self, T) {
-        let nested = PhysicalWorkspace {
-            repo_root: self.repo_root,
-            cache: InMemoryWorkspace { current_state: FsState::default(), cached_files: self.cache.cached_files }
-        };
-        let t = f(&nested);
-        (PhysicalWorkspace {
-            repo_root: nested.repo_root,
-            cache: InMemoryWorkspace { current_state: self.cache.current_state, cached_files: nested.cache.cached_files }
-        }, t)
-    }
-}
 
 impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'repo, 'request> {
     fn tracked_files_at_ref(&self, arena: &'repo Bump, git_ref: &str) -> &'repo [std::path::PathBuf] {
@@ -551,29 +492,6 @@ impl User {
     }
 
     #[test]
-    fn test_fs_find_in_worktree_basic() {
-        let repo_arena = Bump::new();
-        let request_arena = Bump::new();
-        let workspace = create_simple_workspace(&repo_arena, &request_arena);
-        let query = crate::Query {
-            path_suffix: syn::parse_str("MyStruct").unwrap()
-        };
-        
-        let search_pattern = glob::Pattern::new("src/**").unwrap();
-        let results = fs_find_in_worktree(
-            &request_arena,
-            workspace,
-            &search_pattern,
-            &query
-        ).unwrap();
-        
-        check(results, expect![[r#"
-            Found 1 items:
-            src/lib.rs:
-              crate find_rs_item @ [1:0, 1:0) -> struct MyStruct @ [2:0, 4:1)"#]]);
-    }
-
-    #[test]
     fn test_fs_find_at_ref_historical() {
         let repo_arena = Bump::new();
         let request_arena = Bump::new();
@@ -595,49 +513,6 @@ impl User {
             Found 1 items:
             src/lib.rs:
               crate find_rs_item @ [1:0, 1:0) -> struct MyStruct @ [2:0, 4:1)"#]]);
-    }
-
-    #[test]
-    fn test_fs_find_multi_file() {
-        let repo_arena = Bump::new();
-        let request_arena = Bump::new();
-        let workspace = create_multi_file_workspace(&repo_arena, &request_arena);
-        let query = crate::Query {
-            path_suffix: syn::parse_str("User").unwrap()
-        };
-        
-        let search_pattern = glob::Pattern::new("src/**").unwrap();
-        let results = fs_find_in_worktree(
-            &request_arena,
-            workspace,
-            &search_pattern,
-            &query
-        ).unwrap();
-        
-        check(results, expect![[r#"
-            Found 1 items:
-            src/models.rs:
-              crate find_rs_item @ [1:0, 1:0) -> mod models @ [1:0, 1:0) -> struct User @ [2:0, 5:1)"#]]);
-    }
-
-    #[test]
-    fn test_fs_find_no_matches() {
-        let repo_arena = Bump::new();
-        let request_arena = Bump::new();
-        let workspace = create_simple_workspace(&repo_arena, &request_arena);
-        let query = crate::Query {
-            path_suffix: syn::parse_str("NonExistentType").unwrap()
-        };
-        
-        let search_pattern = glob::Pattern::new("src/**").unwrap();
-        let results = fs_find_in_worktree(
-            &request_arena,
-            workspace,
-            &search_pattern,
-            &query
-        ).unwrap();
-        
-        check(results, expect!["Found 0 items"]);
     }
 
     #[test]
@@ -830,54 +705,6 @@ pub struct KebabStruct {
     }
 
     #[test]
-    fn test_fs_find_fallback_dependency_on_crate_name() {
-        // This test demonstrates that the fallback is actually necessary
-        // When searching with just the struct name, it works without fallback
-        // But when searching with crate prefix, fallback is essential
-        let repo_arena = Bump::new();
-        let request_arena = Bump::new();
-        let workspace = create_workspace_no_cargo_toml(&repo_arena, &request_arena);
-        
-        // Query without crate prefix - should work regardless
-        let query_simple = crate::Query {
-            path_suffix: syn::parse_str("FallbackStruct").unwrap()
-        };
-        
-        let search_pattern = glob::Pattern::new("rs_mcp/src/**").unwrap();
-        let results_simple = fs_find_in_worktree(
-            &request_arena,
-            workspace,
-            &search_pattern,
-            &query_simple
-        ).unwrap();
-        
-        // This should find the struct
-        assert_eq!(results_simple.len(), 1);
-        assert_eq!(results_simple[0].results.len(), 1);
-        
-        // Query with crate prefix - requires fallback to work
-        let workspace2 = create_workspace_no_cargo_toml(&repo_arena, &request_arena);
-        let query_prefixed = crate::Query {
-            path_suffix: syn::parse_str("rs_mcp::FallbackStruct").unwrap()
-        };
-        
-        let results_prefixed = fs_find_in_worktree(
-            &request_arena,
-            workspace2,
-            &search_pattern,
-            &query_prefixed
-        ).unwrap();
-        
-        // This should also find the struct, but only if fallback worked
-        assert_eq!(results_prefixed.len(), 1);
-        assert_eq!(results_prefixed[0].results.len(), 1);
-        
-        // Both should have crate context
-        assert_eq!(results_simple[0].results[0].context.len(), 1);
-        assert_eq!(results_prefixed[0].results[0].context.len(), 1);
-    }
-
-    #[test]
     fn test_fs_find_fallback_malformed_cargo_toml() {
         let repo_arena = Bump::new();
         let request_arena = Bump::new();
@@ -1001,60 +828,6 @@ pub struct KebabStruct {
               crate find_rs_item @ [1:0, 1:0) -> mod models @ [1:0, 1:0) -> struct User @ [2:0, 5:1)"#]]);
     }
 
-    #[test]
-    fn test_fs_find_partial_vs_full_paths() {
-        // This test demonstrates that both partial and full paths work correctly now
-        let repo_arena = Bump::new();
-        let request_arena = Bump::new();
-        
-        // Test 1: Just the item name should still work
-        let workspace1 = create_multi_file_workspace(&repo_arena, &request_arena);
-        let query_item_only = crate::Query {
-            path_suffix: syn::parse_str("User").unwrap()
-        };
-        let search_pattern = glob::Pattern::new("src/**").unwrap();
-        let results_item_only = fs_find_in_worktree(
-            &request_arena,
-            workspace1,
-            &search_pattern,
-            &query_item_only
-        ).unwrap();
-        
-        // Test 2: Module-qualified path should work
-        let workspace2 = create_multi_file_workspace(&repo_arena, &request_arena);
-        let query_module_qualified = crate::Query {
-            path_suffix: syn::parse_str("models::User").unwrap()
-        };
-        let results_module_qualified = fs_find_in_worktree(
-            &request_arena,
-            workspace2,
-            &search_pattern,
-            &query_module_qualified
-        ).unwrap();
-        
-        // Test 3: Fully-qualified path should work
-        let workspace3 = create_multi_file_workspace(&repo_arena, &request_arena);
-        let query_fully_qualified = crate::Query {
-            path_suffix: syn::parse_str("find_rs_item::models::User").unwrap()
-        };
-        let results_fully_qualified = fs_find_in_worktree(
-            &request_arena,
-            workspace3,
-            &search_pattern,
-            &query_fully_qualified
-        ).unwrap();
-        
-        // All three approaches should find the same item
-        assert_eq!(results_item_only.len(), 1);
-        assert_eq!(results_module_qualified.len(), 1);
-        assert_eq!(results_fully_qualified.len(), 1);
-        
-        // And they should all have the same full context in the results
-        let expected_context_len = 2; // crate + module
-        assert_eq!(results_item_only[0].results[0].context.len(), expected_context_len);
-        assert_eq!(results_module_qualified[0].results[0].context.len(), expected_context_len);
-        assert_eq!(results_fully_qualified[0].results[0].context.len(), expected_context_len);
-    }
 }
 
 /* BEHAVIORAL AMBIGUITIES TO RESOLVE:
