@@ -1,7 +1,7 @@
 use std::cell::{RefCell};
 use std::process::Command;
 
-use crate::fs::{FsState, InMemoryWorkspace, Workspace};
+use crate::fs::{InMemoryWorkspace, Workspace};
 
 /// Physical workspace backed by actual filesystem, with in-memory caching.
 pub struct PhysicalWorkspace<'repo, 'request> {
@@ -104,50 +104,51 @@ impl<'repo, 'request> PhysicalWorkspace<'repo, 'request> {
 }
 
 impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace<'repo, 'request> {
-    fn tracked_files_at_ref(&self, arena: &'repo bumpalo::Bump, git_ref: &str) -> &'repo [&'repo std::path::Path] {
+    fn tracked_files_at_ref(&self, arena: &'repo bumpalo::Bump, git_ref: &str) -> Result<&'repo [&'repo std::path::Path], crate::fs::WorkspaceError> {
         if let Some(files) = self.cache.borrow_mut().cached_files.commits.get(git_ref) {
-            files.file_names_sorted()
+            Ok(files.file_names_sorted())
         } else {
-            let tracked_files = self.get_tracked_files_at_ref(git_ref).unwrap_or_default();
+            let tracked_files = self.get_tracked_files_at_ref(git_ref)
+                .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
             let ret = arena.alloc_slice_fill_iter(tracked_files);
-            self.cache.borrow_mut().cached_files.commits.insert(git_ref.to_string(), FsState::from_files_lazy(arena, ret));
+            self.cache.borrow_mut().cached_files.commits.insert(git_ref.to_string(), crate::fs::FsState::from_files_lazy(arena, ret));
             self.tracked_files_at_ref(arena, git_ref)
         }
     }
 
-    fn file_contents_at_ref(&self, arena: &'repo bumpalo::Bump, git_ref: &str, path: &'repo std::path::Path) -> &'repo str {
+    fn file_contents_at_ref(&self, arena: &'repo bumpalo::Bump, git_ref: &str, path: &'repo std::path::Path) -> Result<&'repo str, crate::fs::WorkspaceError> {
         if let Some(files) = self.cache.borrow_mut().cached_files.commits.get_mut(git_ref) {
             if let Some(file) = files.get_file_content(path) {
-                file
+                Ok(file)
             } else {
-                let content = self.read_file_content_at_ref(git_ref, path);
-                match content {
-                    Ok(content) => {
-                        files.put_file_content(path, arena.alloc(content));
-                        self.file_contents_at_ref(arena, git_ref, path)
-                    },
-                    Err(_) => todo!("return error"),
-                }
+                let content = self.read_file_content_at_ref(git_ref, path)
+                    .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
+                let allocated_content = arena.alloc_str(&content);
+                files.put_file_content(path, allocated_content);
+                Ok(allocated_content)
             }
         } else {
-            self.tracked_files_at_ref(arena, git_ref);
+            self.tracked_files_at_ref(arena, git_ref)?;
             self.file_contents_at_ref(arena, git_ref, path)
         }
     }
 
-    fn tracked_files_in_worktree(&self, arena: &'request bumpalo::Bump) -> &'request [&'request std::path::Path] {
+    fn tracked_files_in_worktree(&self, arena: &'request bumpalo::Bump) -> Result<&'request [&'request std::path::Path], crate::fs::WorkspaceError> {
         if let Some(files) = &self.cache.borrow().current_state {
-            files.file_names_sorted()
+            Ok(files.file_names_sorted())
         } else {
-            self.cache.borrow_mut().current_state.insert(FsState::from_files_lazy(
-                arena,
-                &self.get_tracked_files().unwrap() // todo: handle error
-            )).file_names_sorted()
+            let tracked_files = self.get_tracked_files()
+                .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
+            let new_state = crate::fs::FsState::from_files_lazy(arena, &tracked_files);
+            let result = new_state.file_names_sorted();
+            let _ = self.cache.borrow_mut().current_state.insert(new_state);
+            Ok(result)
         }
     }
 
-    fn file_contents_in_worktree(&self, arena: &'request bumpalo::Bump, path: &std::path::Path) -> &'request str {
-        let content = self.read_file_content(path).unwrap_or_default();
-        arena.alloc_str(&content)
+    fn file_contents_in_worktree(&self, arena: &'request bumpalo::Bump, path: &'request std::path::Path) -> Result<&'request str, crate::fs::WorkspaceError> {
+        let content = self.read_file_content(path)
+            .map_err(|e| crate::fs::WorkspaceError::IoError { source: e })?;
+        Ok(arena.alloc_str(&content))
     }
 }

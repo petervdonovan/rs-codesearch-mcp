@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use bumpalo::Bump;
+use thiserror::Error;
 
 use crate::{Query, SearchResult};
 
@@ -19,7 +20,7 @@ pub fn fs_find_at_ref<'repo: 'request, 'request>(repo_arena: &'repo Bump, repo: 
         query,
         || repo.tracked_files_at_ref(repo_arena, git_ref),
         |path| repo.file_contents_at_ref(repo_arena, git_ref, path),
-    );
+    )?;
     
     Ok(results)
 }
@@ -33,7 +34,7 @@ pub fn fs_find_in_worktree<'repo: 'request, 'request>(req_arena: &'request Bump,
         query,
         || repo.tracked_files_in_worktree(req_arena),
         |path| repo.file_contents_in_worktree(req_arena, path),
-    );
+    )?;
     
     Ok(results)
 }
@@ -46,20 +47,20 @@ fn fs_find_impl<'arena, GetFiles, GetContent>(
     query: &Query,
     get_files: GetFiles,
     get_content: GetContent,
-) -> Vec<FsSearchResult<'arena>>
+) -> Result<Vec<FsSearchResult<'arena>>, WorkspaceError>
 where
-    GetFiles: FnOnce() -> &'arena [&'arena std::path::Path],
-    GetContent: Fn(&'arena std::path::Path) -> &'arena str,
+    GetFiles: FnOnce() -> Result<&'arena [&'arena std::path::Path], WorkspaceError>,
+    GetContent: Fn(&'arena std::path::Path) -> Result<&'arena str, WorkspaceError>,
 {
     let mut results = Vec::new();
     
-    let tracked_files = get_files();
+    let tracked_files = get_files()?;
     
     // Create a closure that can access file content for Cargo.toml parsing
     let file_content_getter = |path: &std::path::Path| -> Option<&str> {
         // Check if this path is in our tracked files and get its content
         if let Some(p) = tracked_files.iter().find(|p| *p == &path) {
-            Some(get_content(p))
+            get_content(p).ok()
         } else {
             None
         }
@@ -75,7 +76,10 @@ where
         }
 
         // Get the specific file content using the path
-        let file_content = get_content(file_path);
+        let file_content = match get_content(file_path) {
+            Ok(content) => content,
+            Err(_) => continue, // Skip files that can't be read
+        };
         
         // Parse the specific file content
         if let Ok(parsed_file) = syn::parse_file(file_content) {
@@ -113,20 +117,53 @@ where
     }    // Sort results alphabetically by file path
     results.sort_by(|a, b| a.file.cmp(&b.file));
     
-    results
+    Ok(results)
 }
 
-#[derive(Debug)]
+/// Comprehensive error enum for workspace operations
+#[derive(Error, Debug)]
+pub enum WorkspaceError {
+    #[error("Git reference '{git_ref}' not found")]
+    GitRefNotFound { git_ref: String },
+    
+    #[error("File '{path}' not found")]
+    FileNotFound { path: std::path::PathBuf },
+    
+    #[error("File '{path}' not tracked by git")]
+    FileNotTracked { path: std::path::PathBuf },
+    
+    #[error("Git operation failed: {message}")]
+    GitOperationFailed { message: String },
+    
+    #[error("IO error: {source}")]
+    IoError { 
+        #[from]
+        source: std::io::Error 
+    },
+    
+    #[error("UTF-8 conversion error: {source}")]
+    Utf8Error {
+        #[from]
+        source: std::str::Utf8Error
+    },
+}
+
+#[derive(Debug, Error)]
+#[error("Error finding items at git ref: {source}")]
 pub struct FindAtRefError {
-    // todo: fill out using thiserror
+    #[from]
+    pub source: WorkspaceError,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
+#[error("Error finding items in worktree: {source}")]
 pub struct FindInWorktreeError {
-    // todo: fill out using thiserror
+    #[from]
+    pub source: WorkspaceError,
 }
 
 /// Results from searching a single file, containing the file path and all matching items found.
+// #[derive(Debug)]
 pub struct FsSearchResult<'ast> {
     pub file: std::path::PathBuf,
     pub results: Vec<SearchResult<'ast>>
@@ -217,15 +254,15 @@ pub trait Workspace<'repo: 'request, 'request> {
     /// Get list of tracked files at a specific git ref, allocated in the repo arena.]
     /// 
     /// Files are given relative to the repo root.
-    fn tracked_files_at_ref(&self, arena: &'repo Bump, git_ref: &str) -> &'repo [&'repo std::path::Path];
+    fn tracked_files_at_ref(&self, arena: &'repo Bump, git_ref: &str) -> Result<&'repo [&'repo std::path::Path], WorkspaceError>;
     /// Get file contents at a specific git ref, allocated in the repo arena.
-    fn file_contents_at_ref(&self, arena: &'repo Bump, git_ref: &str, path: &'repo std::path::Path) -> &'repo str;
+    fn file_contents_at_ref(&self, arena: &'repo Bump, git_ref: &str, path: &'repo std::path::Path) -> Result<&'repo str, WorkspaceError>;
     /// Get list of tracked files in current worktree, allocated in the request arena.
     /// 
     /// Files are given relative to the repo root.
-    fn tracked_files_in_worktree(&self, arena: &'request Bump) -> &'request [&'request std::path::Path];
+    fn tracked_files_in_worktree(&self, arena: &'request Bump) -> Result<&'request [&'request std::path::Path], WorkspaceError>;
     /// Get file contents in current worktree, allocated in the request arena.
-    fn file_contents_in_worktree(&self, arena: &'request Bump, path: &'request std::path::Path) -> &'request str;
+    fn file_contents_in_worktree(&self, arena: &'request Bump, path: &'request std::path::Path) -> Result<&'request str, WorkspaceError>;
 }
 
 /// Represents either a specific git ref or the current worktree state.
@@ -255,7 +292,8 @@ pub(crate) struct InMemoryWorkspace<'repo, 'request> {
 }
 
 impl<'a> FsState<'a> {
-    pub fn from_files_eager(arena: &'a bumpalo::Bump, files: &[(std::path::PathBuf, &str)]) -> Self {
+    #[cfg(test)]
+    fn from_files_eager(arena: &'a bumpalo::Bump, files: &[(std::path::PathBuf, &str)]) -> Self {
         // Extract and sort file paths
         let mut file_paths: Vec<&'a std::path::Path> = Vec::new();
         let mut cached_files = HashMap::new();
@@ -320,39 +358,48 @@ impl<'a> FsState<'a> {
 
 
 /// Mock workspace for testing, wrapping an in-memory implementation.
+#[cfg(test)]
 struct MockWorkspace<'repo, 'request>(InMemoryWorkspace<'repo, 'request>);
 
-
+#[cfg(test)]
 impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'repo, 'request> {
-    fn tracked_files_at_ref(&self, _arena: &'repo Bump, git_ref: &str) -> &'repo [&'repo std::path::Path] {
+    fn tracked_files_at_ref(&self, _arena: &'repo Bump, git_ref: &str) -> Result<&'repo [&'repo std::path::Path], WorkspaceError> {
         if let Some(state) = self.0.cached_files.commits.get(git_ref) {
-            state.file_names_sorted
+            Ok(state.file_names_sorted)
         } else {
-            todo!("return an error")
+            Err(WorkspaceError::GitRefNotFound { git_ref: git_ref.to_string() })
         }
     }
 
-    fn file_contents_at_ref(&self, _arena: &'repo Bump, git_ref: &str, path: &std::path::Path) -> &'repo str {
+    fn file_contents_at_ref(&self, _arena: &'repo Bump, git_ref: &str, path: &std::path::Path) -> Result<&'repo str, WorkspaceError> {
         if let Some(state) = self.0.cached_files.commits.get(git_ref) {
             if let Some(content) = state.cached_files.get(path) {
-                content
+                Ok(content)
             } else {
-                todo!("return an error")
+                Err(WorkspaceError::FileNotFound { path: path.to_path_buf() })
             }
         } else {
-            todo!("return an error")
+            Err(WorkspaceError::GitRefNotFound { git_ref: git_ref.to_string() })
         }
     }
 
-    fn tracked_files_in_worktree(&self, _arena: &'request Bump) -> &'request [&'request std::path::Path] {
-        self.0.current_state.as_ref().unwrap().file_names_sorted
+    fn tracked_files_in_worktree(&self, _arena: &'request Bump) -> Result<&'request [&'request std::path::Path], WorkspaceError> {
+        if let Some(state) = &self.0.current_state {
+            Ok(state.file_names_sorted)
+        } else {
+            Err(WorkspaceError::FileNotFound { path: "worktree".into() })
+        }
     }
 
-    fn file_contents_in_worktree(&self, arena: &'request Bump, path: &std::path::Path) -> &'request str {
-        if let Some(content) = self.0.current_state.as_ref().unwrap().cached_files.get(path) {
-            arena.alloc_str(content)
+    fn file_contents_in_worktree(&self, arena: &'request Bump, path: &'request std::path::Path) -> Result<&'request str, WorkspaceError> {
+        if let Some(state) = &self.0.current_state {
+            if let Some(content) = state.cached_files.get(path) {
+                Ok(arena.alloc_str(content))
+            } else {
+                Err(WorkspaceError::FileNotFound { path: path.to_path_buf() })
+            }
         } else {
-            arena.alloc_str("")
+            Err(WorkspaceError::FileNotFound { path: "worktree".into() })
         }
     }
 }
@@ -584,15 +631,24 @@ impl User {
         };
         
         let search_pattern = glob::Pattern::new("src/**").unwrap();
-        let results = fs_find_at_ref(
+        let result = fs_find_at_ref(
             &repo_arena,
             &workspace,
             "nonexistent_ref", // This ref doesn't exist in our test data
             &search_pattern,
             &query
-        ).unwrap();
+        );
         
-        check(results, expect!["Found 0 items"]);
+        // Should return an error for non-existent git ref
+        assert!(result.is_err());
+        if let Err(err) = result {
+            match err.source {
+                WorkspaceError::GitRefNotFound { git_ref } => {
+                    assert_eq!(git_ref, "nonexistent_ref");
+                }
+                _ => panic!("Expected GitRefNotFound error"),
+            }
+        }
     }
 
     #[test]
@@ -889,64 +945,3 @@ pub struct KebabStruct {
     }
 
 }
-
-/* BEHAVIORAL AMBIGUITIES TO RESOLVE:
-
-1. **Path filtering scope**: When given a search_path like "src", should fs_find_* functions:
-   - Only search files whose paths start with "src/"?
-   - Search all files but filter results to only those in "src/"?
-   - Use search_path as a hint for performance but return all matches?
-
-   Addressed in doc comments.
-
-2. **File extension handling**: Should the functions:
-   - Only search .rs files?
-   - Search all text files?
-   - Have configurable file extension filters?
-
-   Addressed in doc comments.
-
-3. **Arena lifetime management**: When fs_find_at_ref and fs_find_in_worktree allocate results:
-   - Should the results reference the arena-allocated file contents directly?
-   - Should they copy strings to avoid lifetime issues?
-   - How should errors in parsing be handled vs arena allocation failures?
-
-   Avoid copying stuff when possible. Allocate strings, ASTs etc. once in the appropriate arena, which will all be reclaimed at once when the request ends or when the system decides to destroy and re-create the cache.
-
-4. **Git ref resolution**: For fs_find_at_ref:
-   - Should invalid git refs return empty results or error?
-   - Should it handle branch names, commit hashes, tags equally?
-   - What happens with uncommitted changes in the working directory?
-
-   Addressed in updates to the signature.
-
-5. **Search result ordering**: Should results be:
-   - Ordered by file path alphabetically?
-   - Ordered by relevance/match quality?
-   - Ordered by file modification time?
-   - Left in discovery order for performance?
-
-   Addressed in doc comments.
-
-6. **Concurrent access**: For the workspace implementations:
-   - Should MockWorkspace be thread-safe for testing concurrent scenarios?
-   - Should PhysicalWorkspace handle git repository locks?
-   - How should caching interact with external file system changes?
-
-   TBD, revisit this later
-
-7. **Error propagation**: Currently functions return Vec<FsSearchResult>, but:
-   - Should parse errors in individual files be ignored or surfaced?
-   - Should file system access errors abort the search or continue?
-   - Should there be a separate error enum vs empty results?
-
-   Addressed in signature updates
-
-8. **Memory usage patterns**: For large repositories:
-   - Should there be a maximum number of files to search?
-   - Should file contents be streamed vs loaded entirely into arena?
-   - Should results be lazily evaluated vs eagerly computed?
-
-   TBD, revisit this later. For now keep things simple, return everything eagerly all at once
-
-*/
