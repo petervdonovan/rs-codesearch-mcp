@@ -61,7 +61,7 @@ impl<'repo, 'request> PhysicalWorkspace<'repo, 'request> {
     /// Get tracked files at a specific git ref using git ls-tree
     fn get_tracked_files_at_ref(&self, git_ref: &str) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
         let output = Command::new("git")
-            .args(["ls-tree", "-r", "--name-only", git_ref])
+            .args(["ls-tree", "-r", "--name-only", git_ref, "."])
             .current_dir(&self.repo_root)
             .output()?;
             
@@ -88,7 +88,7 @@ impl<'repo, 'request> PhysicalWorkspace<'repo, 'request> {
     /// Read file content at a specific git ref using git show
     fn read_file_content_at_ref(&self, git_ref: &str, path: &std::path::Path) -> Result<String, std::io::Error> {
         let path_str = path.to_string_lossy();
-        let git_path = format!("{}:{}", git_ref, path_str);
+        let git_path = format!("{}:./{}", git_ref, path_str);
         
         let output = Command::new("git")
             .args(["show", &git_path])
@@ -96,7 +96,7 @@ impl<'repo, 'request> PhysicalWorkspace<'repo, 'request> {
             .output()?;
             
         if !output.status.success() {
-            return Err(std::io::Error::other(format!("git show command failed for {}:{}", git_ref, path_str)));
+            return Err(std::io::Error::other(format!("git show command failed for {}:./{}", git_ref, path_str)));
         }
         
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
