@@ -12,7 +12,7 @@ use crate::{Query, SearchResult};
 /// Parse errors are handled by ignoring the invalid file.
 /// 
 /// Ordering of results is alphabetical by file, then in order of occurrence in the file.
-pub fn fs_find_at_ref<'repo: 'request, 'request>(repo_arena: &'repo Bump, repo: impl Workspace<'repo, 'request>, git_ref: &str, glob: &glob::Pattern, query: &Query) -> Result<Vec<FsSearchResult<'repo>>, FindAtRefError> {
+pub fn fs_find_at_ref<'repo: 'request, 'request>(repo_arena: &'repo Bump, repo: &impl Workspace<'repo, 'request>, git_ref: &str, glob: &glob::Pattern, query: &Query) -> Result<Vec<FsSearchResult<'repo>>, FindAtRefError> {
     let results = fs_find_impl(
         repo_arena,
         glob,
@@ -26,7 +26,7 @@ pub fn fs_find_at_ref<'repo: 'request, 'request>(repo_arena: &'repo Bump, repo: 
 
 /// Search for items matching a query in all Rust files in the current worktree,
 /// recursively within the given glob pattern.
-pub fn fs_find_in_worktree<'repo: 'request, 'request>(req_arena: &'request Bump, repo: impl Workspace<'repo, 'request>, glob: &glob::Pattern, query: &Query) -> Result<Vec<FsSearchResult<'request>>, FindInWorktreeError> {
+pub fn fs_find_in_worktree<'repo: 'request, 'request>(req_arena: &'request Bump, repo: &impl Workspace<'repo, 'request>, glob: &glob::Pattern, query: &Query) -> Result<Vec<FsSearchResult<'request>>, FindInWorktreeError> {
     let results = fs_find_impl(
         req_arena,
         glob,
@@ -48,8 +48,8 @@ fn fs_find_impl<'arena, GetFiles, GetContent>(
     get_content: GetContent,
 ) -> Vec<FsSearchResult<'arena>>
 where
-    GetFiles: FnOnce() -> &'arena [std::path::PathBuf],
-    GetContent: Fn(&std::path::Path) -> &'arena str,
+    GetFiles: FnOnce() -> &'arena [&'arena std::path::Path],
+    GetContent: Fn(&'arena std::path::Path) -> &'arena str,
 {
     let mut results = Vec::new();
     
@@ -58,8 +58,8 @@ where
     // Create a closure that can access file content for Cargo.toml parsing
     let file_content_getter = |path: &std::path::Path| -> Option<&str> {
         // Check if this path is in our tracked files and get its content
-        if tracked_files.iter().any(|p| p == path) {
-            Some(get_content(path))
+        if let Some(p) = tracked_files.iter().find(|p| *p == &path) {
+            Some(get_content(p))
         } else {
             None
         }
@@ -105,7 +105,7 @@ where
             
             if !search_results.is_empty() {
                 results.push(FsSearchResult {
-                    file: file_path.clone(),
+                    file: file_path.to_path_buf(),
                     results: search_results,
                 });
             }
@@ -217,15 +217,15 @@ pub trait Workspace<'repo: 'request, 'request> {
     /// Get list of tracked files at a specific git ref, allocated in the repo arena.]
     /// 
     /// Files are given relative to the repo root.
-    fn tracked_files_at_ref(&self, arena: &'repo Bump, git_ref: &str) -> &'repo [std::path::PathBuf];
+    fn tracked_files_at_ref(&self, arena: &'repo Bump, git_ref: &str) -> &'repo [&'repo std::path::Path];
     /// Get file contents at a specific git ref, allocated in the repo arena.
-    fn file_contents_at_ref(&self, arena: &'repo Bump, git_ref: &str, path: &std::path::Path) -> &'repo str;
+    fn file_contents_at_ref(&self, arena: &'repo Bump, git_ref: &str, path: &'repo std::path::Path) -> &'repo str;
     /// Get list of tracked files in current worktree, allocated in the request arena.
     /// 
     /// Files are given relative to the repo root.
-    fn tracked_files_in_worktree(&self, arena: &'request Bump) -> &'request [std::path::PathBuf];
+    fn tracked_files_in_worktree(&self, arena: &'request Bump) -> &'request [&'request std::path::Path];
     /// Get file contents in current worktree, allocated in the request arena.
-    fn file_contents_in_worktree(&self, arena: &'request Bump, path: &std::path::Path) -> &'request str;
+    fn file_contents_in_worktree(&self, arena: &'request Bump, path: &'request std::path::Path) -> &'request str;
 }
 
 /// Represents either a specific git ref or the current worktree state.
@@ -237,20 +237,85 @@ pub enum MaybeGitRef<'a> {
 /// Cache of historical filesystem states, keyed by git commit hash.
 #[derive(Default)]
 pub(crate) struct History<'a> {
-    pub(crate) commits: HashMap<String, &'a FsState<'a>>,
+    pub(crate) commits: HashMap<String, FsState<'a>>,
 }
 
 /// Snapshot of filesystem state with cached file contents.
 #[derive(Default)]
 pub(crate) struct FsState<'a> {
-    pub(crate) cached_files: HashMap<std::path::PathBuf, &'a str>
+    file_names_sorted: &'a [&'a std::path::Path],
+    cached_files: HashMap<&'a std::path::Path, &'a str>
 }
 
 /// In-memory workspace implementation with separated current state and historical cache.
 #[derive(Default)]
 pub(crate) struct InMemoryWorkspace<'repo, 'request> {
-    pub(crate) current_state: FsState<'request>,
+    pub(crate) current_state: Option<FsState<'request>>,
     pub(crate) cached_files: History<'repo>,
+}
+
+impl<'a> FsState<'a> {
+    pub fn from_files_eager(arena: &'a bumpalo::Bump, files: &[(std::path::PathBuf, &str)]) -> Self {
+        // Extract and sort file paths
+        let mut file_paths: Vec<&'a std::path::Path> = Vec::new();
+        let mut cached_files = HashMap::new();
+        
+        for (path, content) in files {
+            // Allocate the path in the arena
+            let arena_path = arena.alloc(path.clone());
+            let arena_path_ref = arena_path.as_path();
+            file_paths.push(arena_path_ref);
+            
+            // Allocate content in the arena and add to cache
+            let arena_content: &'a str = arena.alloc_str(content);
+            cached_files.insert(arena_path_ref, arena_content);
+        }
+        
+        // Sort the file paths
+        file_paths.sort();
+        
+        // Allocate the sorted slice in the arena
+        let file_names_sorted = arena.alloc_slice_copy(&file_paths);
+        
+        Self {
+            file_names_sorted,
+            cached_files,
+        }
+    }
+    
+    pub fn from_files_lazy(arena: &'a bumpalo::Bump, files: &[std::path::PathBuf]) -> Self {
+        // Extract and sort file paths, but don't load contents yet
+        let mut file_paths: Vec<&'a std::path::Path> = Vec::new();
+        
+        for path in files {
+            // Allocate the path in the arena
+            let arena_path = arena.alloc(path.clone());
+            file_paths.push(arena_path.as_path());
+        }
+        
+        // Sort the file paths
+        file_paths.sort();
+        
+        // Allocate the sorted slice in the arena
+        let file_names_sorted = arena.alloc_slice_copy(&file_paths);
+        
+        // Start with empty cache - contents will be loaded on demand
+        let cached_files = HashMap::new();
+        
+        Self {
+            file_names_sorted,
+            cached_files,
+        }
+    }
+    pub fn file_names_sorted(&self) -> &'a [&'a std::path::Path] {
+        self.file_names_sorted
+    }
+    pub fn get_file_content(&self, path: &std::path::Path) -> Option<&'a str> {
+        self.cached_files.get(path).map(|v| &**v)
+    }
+    pub fn put_file_content(&mut self, path: &'a std::path::Path, content: &'a str) {
+        self.cached_files.insert(path, content);
+    }
 }
 
 
@@ -259,34 +324,32 @@ struct MockWorkspace<'repo, 'request>(InMemoryWorkspace<'repo, 'request>);
 
 
 impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'repo, 'request> {
-    fn tracked_files_at_ref(&self, arena: &'repo Bump, git_ref: &str) -> &'repo [std::path::PathBuf] {
+    fn tracked_files_at_ref(&self, _arena: &'repo Bump, git_ref: &str) -> &'repo [&'repo std::path::Path] {
         if let Some(state) = self.0.cached_files.commits.get(git_ref) {
-            let paths: Vec<_> = state.cached_files.keys().cloned().collect();
-            arena.alloc_slice_fill_iter(paths)
+            state.file_names_sorted
         } else {
-            arena.alloc_slice_fill_iter(std::iter::empty())
+            todo!("return an error")
         }
     }
 
-    fn file_contents_at_ref(&self, arena: &'repo Bump, git_ref: &str, path: &std::path::Path) -> &'repo str {
+    fn file_contents_at_ref(&self, _arena: &'repo Bump, git_ref: &str, path: &std::path::Path) -> &'repo str {
         if let Some(state) = self.0.cached_files.commits.get(git_ref) {
             if let Some(content) = state.cached_files.get(path) {
-                arena.alloc_str(content)
+                content
             } else {
-                arena.alloc_str("")
+                todo!("return an error")
             }
         } else {
-            arena.alloc_str("")
+            todo!("return an error")
         }
     }
 
-    fn tracked_files_in_worktree(&self, arena: &'request Bump) -> &'request [std::path::PathBuf] {
-        let paths: Vec<_> = self.0.current_state.cached_files.keys().cloned().collect();
-        arena.alloc_slice_fill_iter(paths)
+    fn tracked_files_in_worktree(&self, _arena: &'request Bump) -> &'request [&'request std::path::Path] {
+        self.0.current_state.as_ref().unwrap().file_names_sorted
     }
 
     fn file_contents_in_worktree(&self, arena: &'request Bump, path: &std::path::Path) -> &'request str {
-        if let Some(content) = self.0.current_state.cached_files.get(path) {
+        if let Some(content) = self.0.current_state.as_ref().unwrap().cached_files.get(path) {
             arena.alloc_str(content)
         } else {
             arena.alloc_str("")
@@ -297,7 +360,6 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use expect_test::{expect, Expect};
 
     fn check(results: Vec<FsSearchResult>, expect: Expect) {
@@ -320,24 +382,20 @@ mod tests {
         _repo_arena: &'repo Bump, 
         request_arena: &'request Bump
     ) -> MockWorkspace<'repo, 'request> {
-        let mut current_state = FsState::default();
-        
-        // Add Cargo.toml
-        current_state.cached_files.insert(
-            PathBuf::from("Cargo.toml"),
-            request_arena.alloc_str(r#"[package]
+        let files = vec![
+            (
+                std::path::PathBuf::from("Cargo.toml"),
+                r#"[package]
 name = "find-rs-item"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-"#)
-        );
-        
-        // Add src/lib.rs
-        current_state.cached_files.insert(
-            PathBuf::from("src/lib.rs"),
-            request_arena.alloc_str(r#"
+"#
+            ),
+            (
+                std::path::PathBuf::from("src/lib.rs"),
+                r#"
 pub struct MyStruct {
     pub value: i32,
 }
@@ -347,11 +405,14 @@ impl MyStruct {
         Self { value }
     }
 }
-"#)
-        );
+"#
+            )
+        ];
+
+        let current_state = FsState::from_files_eager(request_arena, &files);
 
         MockWorkspace(InMemoryWorkspace {
-            current_state,
+            current_state: Some(current_state),
             cached_files: History::default(),
         })
     }
@@ -361,24 +422,21 @@ impl MyStruct {
         repo_arena: &'repo Bump,
         request_arena: &'request Bump
     ) -> MockWorkspace<'repo, 'request> {
-        // Current worktree state
-        let mut current_state = FsState::default();
-        
-        // Add Cargo.toml to current state
-        current_state.cached_files.insert(
-            PathBuf::from("Cargo.toml"),
-            request_arena.alloc_str(r#"[package]
+        // Current worktree state files
+        let current_files = vec![
+            (
+                std::path::PathBuf::from("Cargo.toml"),
+                r#"[package]
 name = "find-rs-item"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-"#)
-        );
-        
-        current_state.cached_files.insert(
-            PathBuf::from("src/lib.rs"),
-            request_arena.alloc_str(r#"
+"#
+            ),
+            (
+                std::path::PathBuf::from("src/lib.rs"),
+                r#"
 pub struct MyStruct {
     pub value: i32,
     pub name: String,  // Added in current version
@@ -389,27 +447,27 @@ impl MyStruct {
         Self { value, name }
     }
 }
-"#)
-        );
+"#
+            )
+        ];
 
-        // Historical state
-        let mut old_state = FsState::default();
-        
-        // Add Cargo.toml to historical state
-        old_state.cached_files.insert(
-            PathBuf::from("Cargo.toml"),
-            repo_arena.alloc_str(r#"[package]
+        let current_state = FsState::from_files_eager(request_arena, &current_files);
+
+        // Historical state files
+        let historical_files = vec![
+            (
+                std::path::PathBuf::from("Cargo.toml"),
+                r#"[package]
 name = "find-rs-item"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-"#)
-        );
-        
-        old_state.cached_files.insert(
-            PathBuf::from("src/lib.rs"),
-            repo_arena.alloc_str(r#"
+"#
+            ),
+            (
+                std::path::PathBuf::from("src/lib.rs"),
+                r#"
 pub struct MyStruct {
     pub value: i32,
 }
@@ -419,14 +477,17 @@ impl MyStruct {
         Self { value }
     }
 }
-"#)
-        );
+"#
+            )
+        ];
+
+        let old_state = FsState::from_files_eager(repo_arena, &historical_files);
 
         let mut history = History::default();
-        history.commits.insert("abc123".to_string(), repo_arena.alloc(old_state));
+        history.commits.insert("abc123".to_string(), old_state);
 
         MockWorkspace(InMemoryWorkspace {
-            current_state,
+            current_state: Some(current_state),
             cached_files: history,
         })
     }
@@ -436,42 +497,37 @@ impl MyStruct {
         _repo_arena: &'repo Bump,
         request_arena: &'request Bump
     ) -> MockWorkspace<'repo, 'request> {
-        let mut current_state = FsState::default();
-        
-        // Add Cargo.toml
-        current_state.cached_files.insert(
-            PathBuf::from("Cargo.toml"),
-            request_arena.alloc_str(r#"[package]
+        let files = vec![
+            (
+                std::path::PathBuf::from("Cargo.toml"),
+                r#"[package]
 name = "find-rs-item"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-"#)
-        );
-        
-        current_state.cached_files.insert(
-            PathBuf::from("src/lib.rs"),
-            request_arena.alloc_str(r#"
+"#
+            ),
+            (
+                std::path::PathBuf::from("src/lib.rs"),
+                r#"
 pub mod utils;
 pub mod models;
 
 pub use models::User;
-"#)
-        );
-
-        current_state.cached_files.insert(
-            PathBuf::from("src/utils.rs"),
-            request_arena.alloc_str(r#"
+"#
+            ),
+            (
+                std::path::PathBuf::from("src/utils.rs"),
+                r#"
 pub fn helper_function() -> String {
     "helper".to_string()
 }
-"#)
-        );
-
-        current_state.cached_files.insert(
-            PathBuf::from("src/models.rs"),
-            request_arena.alloc_str(r#"
+"#
+            ),
+            (
+                std::path::PathBuf::from("src/models.rs"),
+                r#"
 pub struct User {
     pub id: u64,
     pub name: String,
@@ -482,11 +538,14 @@ impl User {
         Self { id, name }
     }
 }
-"#)
-        );
+"#
+            )
+        ];
+
+        let current_state = FsState::from_files_eager(request_arena, &files);
 
         MockWorkspace(InMemoryWorkspace {
-            current_state,
+            current_state: Some(current_state),
             cached_files: History::default(),
         })
     }
@@ -503,7 +562,7 @@ impl User {
         let search_pattern = glob::Pattern::new("src/**").unwrap();
         let results = fs_find_at_ref(
             &repo_arena,
-            workspace,
+            &workspace,
             "abc123",
             &search_pattern,
             &query
@@ -527,7 +586,7 @@ impl User {
         let search_pattern = glob::Pattern::new("src/**").unwrap();
         let results = fs_find_at_ref(
             &repo_arena,
-            workspace,
+            &workspace,
             "nonexistent_ref", // This ref doesn't exist in our test data
             &search_pattern,
             &query
@@ -549,7 +608,7 @@ impl User {
         let specific_pattern = glob::Pattern::new("src/models.rs").unwrap();
         let results = fs_find_in_worktree(
             &request_arena,
-            workspace,
+            &workspace,
             &specific_pattern,
             &query
         ).unwrap();
@@ -565,20 +624,21 @@ impl User {
         _repo_arena: &'repo Bump, 
         request_arena: &'request Bump
     ) -> MockWorkspace<'repo, 'request> {
-        let mut current_state = FsState::default();
-        
-        // No Cargo.toml file - should fall back to directory name "rs_mcp"
-        current_state.cached_files.insert(
-            PathBuf::from("rs_mcp/src/lib.rs"),
-            request_arena.alloc_str(r#"
+        let files = vec![
+            (
+                std::path::PathBuf::from("rs_mcp/src/lib.rs"),
+                r#"
 pub struct FallbackStruct {
     pub value: i32,
 }
-"#)
-        );
+"#
+            )
+        ];
+
+        let current_state = FsState::from_files_eager(request_arena, &files);
 
         MockWorkspace(InMemoryWorkspace {
-            current_state,
+            current_state: Some(current_state),
             cached_files: History::default(),
         })
     }
@@ -588,27 +648,27 @@ pub struct FallbackStruct {
         _repo_arena: &'repo Bump, 
         request_arena: &'request Bump
     ) -> MockWorkspace<'repo, 'request> {
-        let mut current_state = FsState::default();
-        
-        // Malformed Cargo.toml - should fall back to directory name "rs_mcp"
-        current_state.cached_files.insert(
-            PathBuf::from("rs_mcp/Cargo.toml"),
-            request_arena.alloc_str(r#"[package
+        let files = vec![
+            (
+                std::path::PathBuf::from("rs_mcp/Cargo.toml"),
+                r#"[package
 name = "broken-toml
-version = 0.1.0"#) // Missing closing bracket and quotes
-        );
-        
-        current_state.cached_files.insert(
-            PathBuf::from("rs_mcp/src/lib.rs"),
-            request_arena.alloc_str(r#"
+version = 0.1.0"# // Missing closing bracket and quotes
+            ),
+            (
+                std::path::PathBuf::from("rs_mcp/src/lib.rs"),
+                r#"
 pub struct MalformedStruct {
     pub value: i32,
 }
-"#)
-        );
+"#
+            )
+        ];
+
+        let current_state = FsState::from_files_eager(request_arena, &files);
 
         MockWorkspace(InMemoryWorkspace {
-            current_state,
+            current_state: Some(current_state),
             cached_files: History::default(),
         })
     }
@@ -618,30 +678,30 @@ pub struct MalformedStruct {
         _repo_arena: &'repo Bump, 
         request_arena: &'request Bump
     ) -> MockWorkspace<'repo, 'request> {
-        let mut current_state = FsState::default();
-        
-        // Cargo.toml without package.name - should fall back to directory name "rs_mcp"
-        current_state.cached_files.insert(
-            PathBuf::from("rs_mcp/Cargo.toml"),
-            request_arena.alloc_str(r#"[package]
+        let files = vec![
+            (
+                std::path::PathBuf::from("rs_mcp/Cargo.toml"),
+                r#"[package]
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-"#)
-        );
-        
-        current_state.cached_files.insert(
-            PathBuf::from("rs_mcp/src/lib.rs"),
-            request_arena.alloc_str(r#"
+"#
+            ),
+            (
+                std::path::PathBuf::from("rs_mcp/src/lib.rs"),
+                r#"
 pub struct NoNameStruct {
     pub value: i32,
 }
-"#)
-        );
+"#
+            )
+        ];
+
+        let current_state = FsState::from_files_eager(request_arena, &files);
 
         MockWorkspace(InMemoryWorkspace {
-            current_state,
+            current_state: Some(current_state),
             cached_files: History::default(),
         })
     }
@@ -651,31 +711,31 @@ pub struct NoNameStruct {
         _repo_arena: &'repo Bump, 
         request_arena: &'request Bump
     ) -> MockWorkspace<'repo, 'request> {
-        let mut current_state = FsState::default();
-        
-        // Cargo.toml with kebab-case name - should convert to snake_case
-        current_state.cached_files.insert(
-            PathBuf::from("Cargo.toml"),
-            request_arena.alloc_str(r#"[package]
+        let files = vec![
+            (
+                std::path::PathBuf::from("Cargo.toml"),
+                r#"[package]
 name = "kebab-case-crate"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-"#)
-        );
-        
-        current_state.cached_files.insert(
-            PathBuf::from("src/lib.rs"),
-            request_arena.alloc_str(r#"
+"#
+            ),
+            (
+                std::path::PathBuf::from("src/lib.rs"),
+                r#"
 pub struct KebabStruct {
     pub value: i32,
 }
-"#)
-        );
+"#
+            )
+        ];
+
+        let current_state = FsState::from_files_eager(request_arena, &files);
 
         MockWorkspace(InMemoryWorkspace {
-            current_state,
+            current_state: Some(current_state),
             cached_files: History::default(),
         })
     }
@@ -692,7 +752,7 @@ pub struct KebabStruct {
         let search_pattern = glob::Pattern::new("rs_mcp/src/**").unwrap();
         let results = fs_find_in_worktree(
             &request_arena,
-            workspace,
+            &workspace,
             &search_pattern,
             &query
         ).unwrap();
@@ -716,7 +776,7 @@ pub struct KebabStruct {
         let search_pattern = glob::Pattern::new("rs_mcp/src/**").unwrap();
         let results = fs_find_in_worktree(
             &request_arena,
-            workspace,
+            &workspace,
             &search_pattern,
             &query
         ).unwrap();
@@ -740,7 +800,7 @@ pub struct KebabStruct {
         let search_pattern = glob::Pattern::new("rs_mcp/src/**").unwrap();
         let results = fs_find_in_worktree(
             &request_arena,
-            workspace,
+            &workspace,
             &search_pattern,
             &query
         ).unwrap();
@@ -764,7 +824,7 @@ pub struct KebabStruct {
         let search_pattern = glob::Pattern::new("src/**").unwrap();
         let results = fs_find_in_worktree(
             &request_arena,
-            workspace,
+            &workspace,
             &search_pattern,
             &query
         ).unwrap();
@@ -790,7 +850,7 @@ pub struct KebabStruct {
         let search_pattern = glob::Pattern::new("src/**").unwrap();
         let results = fs_find_in_worktree(
             &request_arena,
-            workspace,
+            &workspace,
             &search_pattern,
             &query
         ).unwrap();
@@ -816,7 +876,7 @@ pub struct KebabStruct {
         let search_pattern = glob::Pattern::new("src/**").unwrap();
         let results = fs_find_in_worktree(
             &request_arena,
-            workspace,
+            &workspace,
             &search_pattern,
             &query
         ).unwrap();

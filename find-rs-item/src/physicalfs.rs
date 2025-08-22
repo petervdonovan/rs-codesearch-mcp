@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{RefCell};
 use std::process::Command;
 
 use crate::fs::{FsState, InMemoryWorkspace, Workspace};
@@ -6,7 +6,7 @@ use crate::fs::{FsState, InMemoryWorkspace, Workspace};
 /// Physical workspace backed by actual filesystem, with in-memory caching.
 pub struct PhysicalWorkspace<'repo, 'request> {
     repo_root: std::path::PathBuf,
-    cache: Cell<InMemoryWorkspace<'repo, 'request>>,
+    cache: RefCell<InMemoryWorkspace<'repo, 'request>>,
 }
 
 impl<'repo> PhysicalWorkspace<'repo, 'static> {
@@ -22,15 +22,15 @@ impl<'repo, 'request> PhysicalWorkspace<'repo, 'request> {
     pub fn handle_request<'subrequest, F: FnOnce(&PhysicalWorkspace<'repo, 'subrequest>) -> T, T>(self, f: F) -> (Self, T) {
         let nested = PhysicalWorkspace {
             repo_root: self.repo_root,
-            cache: Cell::new(InMemoryWorkspace { 
-                current_state: FsState::default(), 
+            cache: RefCell::new(InMemoryWorkspace { 
+                current_state: Default::default(), 
                 cached_files: self.cache.take().cached_files 
             })
         };
         let t = f(&nested);
         (PhysicalWorkspace {
             repo_root: nested.repo_root,
-            cache: Cell::new(InMemoryWorkspace { 
+            cache: RefCell::new(InMemoryWorkspace { 
                 current_state: self.cache.take().current_state, 
                 cached_files: nested.cache.take().cached_files 
             })
@@ -104,42 +104,50 @@ impl<'repo, 'request> PhysicalWorkspace<'repo, 'request> {
 }
 
 impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace<'repo, 'request> {
-    fn tracked_files_at_ref(&self, arena: &'repo bumpalo::Bump, git_ref: &str) -> &'repo [std::path::PathBuf] {
-        let tracked_files = self.get_tracked_files_at_ref(git_ref).unwrap_or_default();
-        arena.alloc_slice_fill_iter(tracked_files)
+    fn tracked_files_at_ref(&self, arena: &'repo bumpalo::Bump, git_ref: &str) -> &'repo [&'repo std::path::Path] {
+        if let Some(files) = self.cache.borrow_mut().cached_files.commits.get(git_ref) {
+            files.file_names_sorted()
+        } else {
+            let tracked_files = self.get_tracked_files_at_ref(git_ref).unwrap_or_default();
+            let ret = arena.alloc_slice_fill_iter(tracked_files);
+            self.cache.borrow_mut().cached_files.commits.insert(git_ref.to_string(), FsState::from_files_lazy(arena, ret));
+            self.tracked_files_at_ref(arena, git_ref)
+        }
     }
 
-    fn file_contents_at_ref(&self, arena: &'repo bumpalo::Bump, git_ref: &str, path: &std::path::Path) -> &'repo str {
-        let content = self.read_file_content_at_ref(git_ref, path).unwrap_or_default();
-        arena.alloc_str(&content)
+    fn file_contents_at_ref(&self, arena: &'repo bumpalo::Bump, git_ref: &str, path: &'repo std::path::Path) -> &'repo str {
+        if let Some(files) = self.cache.borrow_mut().cached_files.commits.get_mut(git_ref) {
+            if let Some(file) = files.get_file_content(path) {
+                file
+            } else {
+                let content = self.read_file_content_at_ref(git_ref, path);
+                match content {
+                    Ok(content) => {
+                        files.put_file_content(path, arena.alloc(content));
+                        self.file_contents_at_ref(arena, git_ref, path)
+                    },
+                    Err(_) => todo!("return error"),
+                }
+            }
+        } else {
+            self.tracked_files_at_ref(arena, git_ref);
+            self.file_contents_at_ref(arena, git_ref, path)
+        }
     }
 
-    fn tracked_files_in_worktree(&self, arena: &'request bumpalo::Bump) -> &'request [std::path::PathBuf] {
-        let tracked_files = self.get_tracked_files().unwrap_or_default();
-        arena.alloc_slice_fill_iter(tracked_files)
+    fn tracked_files_in_worktree(&self, arena: &'request bumpalo::Bump) -> &'request [&'request std::path::Path] {
+        if let Some(files) = &self.cache.borrow().current_state {
+            files.file_names_sorted()
+        } else {
+            self.cache.borrow_mut().current_state.insert(FsState::from_files_lazy(
+                arena,
+                &self.get_tracked_files().unwrap() // todo: handle error
+            )).file_names_sorted()
+        }
     }
 
     fn file_contents_in_worktree(&self, arena: &'request bumpalo::Bump, path: &std::path::Path) -> &'request str {
         let content = self.read_file_content(path).unwrap_or_default();
         arena.alloc_str(&content)
-    }
-}
-
-// Also implement the trait for references to enable use with handle_request
-impl<'repo: 'request, 'request> Workspace<'repo, 'request> for &PhysicalWorkspace<'repo, 'request> {
-    fn tracked_files_at_ref(&self, arena: &'repo bumpalo::Bump, git_ref: &str) -> &'repo [std::path::PathBuf] {
-        (*self).tracked_files_at_ref(arena, git_ref)
-    }
-
-    fn file_contents_at_ref(&self, arena: &'repo bumpalo::Bump, git_ref: &str, path: &std::path::Path) -> &'repo str {
-        (*self).file_contents_at_ref(arena, git_ref, path)
-    }
-
-    fn tracked_files_in_worktree(&self, arena: &'request bumpalo::Bump) -> &'request [std::path::PathBuf] {
-        (*self).tracked_files_in_worktree(arena)
-    }
-
-    fn file_contents_in_worktree(&self, arena: &'request bumpalo::Bump, path: &std::path::Path) -> &'request str {
-        (*self).file_contents_in_worktree(arena, path)
     }
 }
