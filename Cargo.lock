@@ -568,7 +568,15 @@ dependencies = [
 name = "rs-mcp"
 version = "0.1.0"
 dependencies = [
+ "bumpalo",
+ "find-rs-item",
+ "glob",
  "rmcp",
+ "schemars",
+ "serde",
+ "serde_json",
+ "syn",
+ "thiserror",
  "tokio",
 ]
 
