@@ -1,7 +1,8 @@
 use std::cell::{RefCell};
 use std::process::Command;
 
-use crate::fs::{InMemoryWorkspace, Workspace};
+use crate::fs::{InMemoryWorkspace, Workspace, FsState};
+use crate::FindRsItemArenas;
 
 /// Physical workspace backed by actual filesystem, with in-memory caching.
 pub struct PhysicalWorkspace<'repo, 'request> {
@@ -19,22 +20,33 @@ impl<'repo> PhysicalWorkspace<'repo, 'static> {
 impl<'repo, 'request> PhysicalWorkspace<'repo, 'request> {
     /// Execute a function with a nested request scope, preserving repository-level cache.
     /// Returns both the updated workspace and the function result.
-    pub fn handle_request<'subrequest, F: FnOnce(&PhysicalWorkspace<'repo, 'subrequest>) -> T, T>(self, f: F) -> (Self, T) {
+    pub fn handle_request<'subrequest, F: FnOnce(&PhysicalWorkspace<'repo, 'subrequest>) -> T, T>(&mut self, f: F) -> T {
+        // Create a nested workspace for the request using the repo-level cached files
         let nested = PhysicalWorkspace {
-            repo_root: self.repo_root,
+            repo_root: self.repo_root.clone(),
             cache: RefCell::new(InMemoryWorkspace { 
                 current_state: Default::default(), 
                 cached_files: self.cache.take().cached_files 
             })
         };
+
+        // Run the user callback against the nested request-scoped workspace
         let t = f(&nested);
-        (PhysicalWorkspace {
+
+        // Restore repo-level cache by swapping fields back
+        let restored = PhysicalWorkspace {
             repo_root: nested.repo_root,
             cache: RefCell::new(InMemoryWorkspace { 
                 current_state: self.cache.take().current_state, 
                 cached_files: nested.cache.take().cached_files 
             })
-        }, t)
+        };
+
+        // Replace self's fields with the restored values
+        self.repo_root = restored.repo_root;
+        self.cache = restored.cache;
+
+        t
     }
 
     /// Get tracked files using git ls-files command
@@ -104,28 +116,30 @@ impl<'repo, 'request> PhysicalWorkspace<'repo, 'request> {
 }
 
 impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace<'repo, 'request> {
-    fn tracked_files_at_ref(&self, arena: &'repo bumpalo::Bump, git_ref: &str) -> Result<&'repo [&'repo std::path::Path], crate::fs::WorkspaceError> {
+    fn tracked_files_at_ref(&self, arena: &'repo FindRsItemArenas, git_ref: &str) -> Result<&'repo [std::path::PathBuf], crate::fs::WorkspaceError> {
         if let Some(files) = self.cache.borrow_mut().cached_files.commits.get(git_ref) {
             Ok(files.file_names_sorted())
         } else {
             let tracked_files = self.get_tracked_files_at_ref(git_ref)
                 .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
-            let ret = arena.alloc_slice_fill_iter(tracked_files);
-            self.cache.borrow_mut().cached_files.commits.insert(git_ref.to_string(), crate::fs::FsState::from_files_lazy(arena, ret));
+            let ret = tracked_files; // we'll pass slice of PathBuf to from_files_lazy which will allocate
+            self.cache.borrow_mut().cached_files.commits.insert(git_ref.to_string(), crate::fs::FsState::from_files_lazy(arena, &ret));
             self.tracked_files_at_ref(arena, git_ref)
         }
     }
 
-    fn file_contents_at_ref(&self, arena: &'repo bumpalo::Bump, git_ref: &str, path: &'repo std::path::Path) -> Result<&'repo str, crate::fs::WorkspaceError> {
+    fn file_contents_at_ref(&self, arena: &'repo FindRsItemArenas, git_ref: &str, path: &'repo std::path::Path) -> Result<&'repo str, crate::fs::WorkspaceError> {
         if let Some(files) = self.cache.borrow_mut().cached_files.commits.get_mut(git_ref) {
             if let Some(file) = files.get_file_content(path) {
                 Ok(file)
             } else {
                 let content = self.read_file_content_at_ref(git_ref, path)
                     .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
-                let allocated_content = arena.alloc_str(&content);
-                files.put_file_content(path, allocated_content);
-                Ok(allocated_content)
+                // store the content string in arena and return a &str
+                let stored = arena.str_alloc.alloc(content);
+                let stored_str: &str = stored.as_str();
+                files.put_file_content(path, stored_str);
+                Ok(stored_str)
             }
         } else {
             self.tracked_files_at_ref(arena, git_ref)?;
@@ -133,7 +147,7 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
         }
     }
 
-    fn tracked_files_in_worktree(&self, arena: &'request bumpalo::Bump) -> Result<&'request [&'request std::path::Path], crate::fs::WorkspaceError> {
+    fn tracked_files_in_worktree(&self, arena: &'request FindRsItemArenas) -> Result<&'request [std::path::PathBuf], crate::fs::WorkspaceError> {
         if let Some(files) = &self.cache.borrow().current_state {
             Ok(files.file_names_sorted())
         } else {
@@ -146,9 +160,10 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
         }
     }
 
-    fn file_contents_in_worktree(&self, arena: &'request bumpalo::Bump, path: &'request std::path::Path) -> Result<&'request str, crate::fs::WorkspaceError> {
+    fn file_contents_in_worktree(&self, arena: &'request FindRsItemArenas, path: &'request std::path::Path) -> Result<&'request str, crate::fs::WorkspaceError> {
         let content = self.read_file_content(path)
             .map_err(|e| crate::fs::WorkspaceError::IoError { source: e })?;
-        Ok(arena.alloc_str(&content))
+        let stored = arena.str_alloc.alloc(content);
+        Ok(stored.as_str())
     }
 }

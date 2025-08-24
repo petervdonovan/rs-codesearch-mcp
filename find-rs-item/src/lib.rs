@@ -3,6 +3,8 @@ use syn::visit::Visit;
 mod display;
 pub mod fs;
 pub mod physicalfs;
+mod arenas;
+pub use arenas::FindRsItemArenas;
 
 /// Find all items with paths matching the given query.
 pub fn find<'ast>(f: &'ast syn::File, query: &Query) -> Vec<SearchResult<'ast>> {

@@ -4,7 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-bumpalo.workspace = true
+typed-arena.workspace = true
+yoke.workspace = true
 find-rs-item.path = "../find-rs-item"
 rmcp = { workspace = true, features = ["transport-io"] }
 serde_json.workspace = true

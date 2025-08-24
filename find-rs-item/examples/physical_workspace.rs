@@ -10,13 +10,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let search_pattern = glob::Pattern::new("src/**/*.rs")?;
     
     // Create a workspace
-    let workspace = PhysicalWorkspace::new(repo_root);
+    let mut workspace = PhysicalWorkspace::new(repo_root);
     
     // Test 1: Find a function in the current worktree
     println!("1. Finding 'find' function in worktree:");
     let query = Query::new("find")?;
-    let arena = bumpalo::Bump::new();
-    let (workspace, results) = workspace.handle_request(|workspace| {
+    let arena = find_rs_item::FindRsItemArenas::new();
+    let results = workspace.handle_request(|workspace| {
         fs_find_in_worktree(&arena, workspace, &search_pattern, &query)
     });
     match results {
@@ -32,8 +32,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Test 2: Find a struct
     println!("2. Finding 'PhysicalWorkspace' struct:");
     let query = Query::new("PhysicalWorkspace")?;
-    let arena = bumpalo::Bump::new();
-    let (workspace, results) = workspace.handle_request(|workspace| {
+    let arena = find_rs_item::FindRsItemArenas::new();
+    let results = workspace.handle_request(|workspace| {
         fs_find_in_worktree(&arena, workspace, &search_pattern, &query)
     });
     match results {
@@ -49,8 +49,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Test 3: Find with module prefix
     println!("3. Finding 'physicalfs::PhysicalWorkspace':");
     let query = Query::new("physicalfs::PhysicalWorkspace")?;
-    let arena = bumpalo::Bump::new();
-    let (workspace, results) = workspace.handle_request(|workspace| {
+    let arena = find_rs_item::FindRsItemArenas::new();
+    let results = workspace.handle_request(|workspace| {
         fs_find_in_worktree(&arena, workspace, &search_pattern, &query)
     });
     match results {
@@ -66,8 +66,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Test 4: Find at a specific git ref (HEAD)
     println!("4. Finding 'find' function at HEAD:");
     let query = Query::new("find")?;
-    let arena = bumpalo::Bump::new();
-    let (_workspace, results) = workspace.handle_request(|workspace| {
+    let arena = find_rs_item::FindRsItemArenas::new();
+    let results = workspace.handle_request(|workspace| {
         fs_find_at_ref(&arena, workspace, "HEAD", &search_pattern, &query)
     });
     match results {
