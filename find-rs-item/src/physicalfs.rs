@@ -49,6 +49,12 @@ impl<'repo, 'request> PhysicalWorkspace<'repo, 'request> {
         t
     }
 
+    /// Clear repository-level cached data (historical commits and current_state).
+    /// This is used by the server actor to free memory when pressure is high.
+    pub fn clear_repo_cache(&mut self) {
+        self.cache = Default::default();
+    }
+
     /// Get tracked files using git ls-files command
     fn get_tracked_files(&self) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
         let output = Command::new("git")

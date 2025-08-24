@@ -16,3 +16,4 @@ syn.features = ["full", "visit"]
 glob.workspace = true
 thiserror.workspace = true
 schemars.workspace = true
+stats_alloc.workspace = true
