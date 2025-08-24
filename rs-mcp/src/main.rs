@@ -309,22 +309,6 @@ fn actor_loop(mut rx: tokio::sync::mpsc::Receiver<ActorRequest>) {
     }
 }
 
-/// Return resident set size in bytes by parsing `/proc/self/status` VmRSS field on Linux.
-fn current_rss_bytes() -> Option<u64> {
-    let s = std::fs::read_to_string("/proc/self/status").ok()?;
-    for line in s.lines() {
-        if line.starts_with("VmRSS:") {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 {
-                if let Ok(kb) = parts[1].parse::<u64>() {
-                    return Some(kb * 1024);
-                }
-            }
-        }
-    }
-    None
-}
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("Starting find-rs-item MCP server...");
