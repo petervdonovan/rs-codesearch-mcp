@@ -122,7 +122,7 @@ impl FindServer {
             .send(req)
             .await
             .map_err(|e| format!("actor send error: {}", e))?;
-        let result = tokio::task::block_in_place(|| resp_rx.blocking_recv())
+        let result = resp_rx.await
             .map_err(|_| "actor response cancelled".to_string())?;
         result.map(Json)
     }
