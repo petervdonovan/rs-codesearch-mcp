@@ -1,7 +1,7 @@
 use std::cell::{RefCell};
 use std::process::Command;
 
-use crate::fs::{InMemoryWorkspace, Workspace, FsState};
+use crate::fs::{InMemoryWorkspace, Workspace};
 use crate::FindRsItemArenas;
 
 /// Physical workspace backed by actual filesystem, with in-memory caching.

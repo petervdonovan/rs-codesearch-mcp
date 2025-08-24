@@ -14,7 +14,6 @@ edition = "2024"
 [workspace.dependencies]
 bumpalo = "3.19.0"
 typed-arena = "2.0.1"
-yoke = "0.6.1"
 expect-test = "1.5.1"
 glob = "0.3.3"
 proc-macro2 = { version = "1.0.101", features = ["span-locations"] }

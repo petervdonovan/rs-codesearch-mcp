@@ -5,7 +5,6 @@ edition.workspace = true
 
 [dependencies]
 typed-arena.workspace = true
-yoke.workspace = true
 find-rs-item.path = "../find-rs-item"
 rmcp = { workspace = true, features = ["transport-io"] }
 serde_json.workspace = true

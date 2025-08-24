@@ -19,12 +19,11 @@ use serde::{Deserialize, Serialize};
 use find_rs_item::FindRsItemArenas;
 use find_rs_item::fs::{fs_find_at_ref, fs_find_in_worktree};
 use find_rs_item::{Query, physicalfs::PhysicalWorkspace};
-use yoke::Yoke;
-use std::sync::Arc;
-use glob::Pattern;
-use std::collections::HashMap;
+// yoke not needed in actor design
+use std::sync::mpsc::{channel, Sender};
+use tokio::sync::oneshot;
+// glob::Pattern not needed in actor-forwarding server
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 const DEFAULT_PATTERN_STR: &str = "**/*.rs";
 
@@ -60,10 +59,23 @@ pub struct FileResult {
     pub matches: Vec<String>,
 }
 
+pub enum ActorRequest {
+    FindInWorktree {
+        pattern: String,
+        query: String,
+        resp: oneshot::Sender<Result<Vec<FileResult>, String>>,
+    },
+    FindAtRef {
+        git_ref: String,
+        pattern: String,
+        query: String,
+        resp: oneshot::Sender<Result<Vec<FileResult>, String>>,
+    },
+}
+
 pub struct FindServer {
     tool_router: ToolRouter<Self>,
-    /// Thread-safe storage for a yoked tuple (&arena, PhysicalWorkspace) together with its owning arena.
-    pub yoked: Mutex<Option<Yoke<(&'static FindRsItemArenas, PhysicalWorkspace<'static>), Box<FindRsItemArenas>>>>,
+    actor_tx: Sender<ActorRequest>,
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -79,10 +91,10 @@ impl FindServer {
     /// Construct a `FindServer`, passing a reference to a shared, thread-safe
     /// arena (`Arc<Mutex<Bump>>`). The function accepts a reference to the Arc
     /// so we retain the requested 'a lifetime parameter in the type.
-    pub fn new() -> Self {
+    pub fn new(actor_tx: Sender<ActorRequest>) -> Self {
         Self {
             tool_router: Self::tool_router(),
-            yoked: Mutex::new(None),
+            actor_tx,
         }
     }
 
@@ -95,47 +107,12 @@ impl FindServer {
         &self,
         params: Parameters<FindRequest>,
     ) -> Result<Json<Vec<FileResult>>, String> {
-        // Build glob pattern and query
-        let pattern_str = params
-            .0
-            .pattern
-            .clone()
-            .unwrap_or_else(|| DEFAULT_PATTERN_STR.to_string());
-        let glob = Pattern::new(&pattern_str).map_err(|e| format!("bad pattern: {}", e))?;
-        let query = Query::new(&params.0.query).map_err(|e| format!("bad query: {}", e))?;
-
-        // Lock the yoked workspace and use it
-        let mut maybe_yoked = self.yoked.lock().unwrap();
-        let result = if let Some(yoke) = maybe_yoked.as_mut() {
-            // Get mutable access to the yoked output: (&arena, PhysicalWorkspace)
-            let out = yoke.get_mut();
-            let arena: &FindRsItemArenas = out.0;
-            let ws: &mut PhysicalWorkspace = &mut out.1;
-
-            // Run the request-scoped operation using the workspace's handle_request
-            let res = ws.handle_request(|req_ws| match fs_find_in_worktree(arena, req_ws, &glob, &query) {
-                Ok(fs_results) => {
-                    let out: Vec<FileResult> = fs_results
-                        .into_iter()
-                        .map(|r| {
-                            let matches = r.results.into_iter().map(|s| s.to_string()).collect();
-                            FileResult {
-                                file: r.file.display().to_string(),
-                                matches,
-                            }
-                        })
-                        .collect();
-                    Ok(out)
-                }
-                Err(e) => Err(format!("workspace error: {}", e)),
-            });
-
-            res
-        } else {
-            Err("server workspace not initialized".to_string())
-        };
-
-        result.map(Json)
+    let pattern_str = params.0.pattern.clone().unwrap_or_else(|| DEFAULT_PATTERN_STR.to_string());
+    let (resp_tx, resp_rx) = oneshot::channel();
+    let req = ActorRequest::FindInWorktree { pattern: pattern_str, query: params.0.query.clone(), resp: resp_tx };
+    self.actor_tx.send(req).map_err(|e| format!("actor send error: {}", e))?;
+    let result = tokio::task::block_in_place(|| resp_rx.blocking_recv()).map_err(|_| "actor response cancelled".to_string())?;
+    result.map(Json)
     }
 
     /// Search files at a specific git ref
@@ -147,44 +124,12 @@ impl FindServer {
         &self,
         params: Parameters<FindAtRefRequest>,
     ) -> Result<Json<Vec<FileResult>>, String> {
-        let pattern_str = params
-            .0
-            .pattern
-            .clone()
-            .unwrap_or_else(|| DEFAULT_PATTERN_STR.to_string());
-        let glob = Pattern::new(&pattern_str).map_err(|e| format!("bad pattern: {}", e))?;
-        let query = Query::new(&params.0.query).map_err(|e| format!("bad query: {}", e))?;
-
-        // Lock the yoked workspace and use it
-        let mut maybe_yoked = self.yoked.lock().unwrap();
-        let result = if let Some(yoke) = maybe_yoked.as_mut() {
-            let out = yoke.get_mut();
-            let arena: &FindRsItemArenas = out.0;
-            let ws: &mut PhysicalWorkspace = &mut out.1;
-
-            let res = ws.handle_request(|req_ws| match fs_find_at_ref(arena, req_ws, &params.0.git_ref, &glob, &query) {
-                Ok(fs_results) => {
-                    let out: Vec<FileResult> = fs_results
-                        .into_iter()
-                        .map(|r| {
-                            let matches = r.results.into_iter().map(|s| s.to_string()).collect();
-                            FileResult {
-                                file: r.file.display().to_string(),
-                                matches,
-                            }
-                        })
-                        .collect();
-                    Ok(out)
-                }
-                Err(e) => Err(format!("workspace error: {}", e)),
-            });
-
-            res
-        } else {
-            Err("server workspace not initialized".to_string())
-        };
-
-        result.map(Json)
+    let pattern_str = params.0.pattern.clone().unwrap_or_else(|| DEFAULT_PATTERN_STR.to_string());
+    let (resp_tx, resp_rx) = oneshot::channel();
+    let req = ActorRequest::FindAtRef { git_ref: params.0.git_ref.clone(), pattern: pattern_str, query: params.0.query.clone(), resp: resp_tx };
+    self.actor_tx.send(req).map_err(|e| format!("actor send error: {}", e))?;
+    let result = tokio::task::block_in_place(|| resp_rx.blocking_recv()).map_err(|_| "actor response cancelled".to_string())?;
+    result.map(Json)
     }
 
     #[tool(name = "get_info", description = "Get server info")]
@@ -197,22 +142,54 @@ fn get_repo_root() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+fn handle_find_in_worktree<'repo,'req>(arena: &'repo FindRsItemArenas, workspace: &PhysicalWorkspace<'repo, 'req>, pattern: &str, query: &str) -> Result<Vec<FileResult>, String>
+where 'repo: 'req
+{
+    let glob = glob::Pattern::new(pattern).map_err(|e| format!("bad pattern: {}", e))?;
+    let q = Query::new(query).map_err(|e| format!("bad query: {}", e))?;
+    fs_find_in_worktree(arena, workspace, &glob, &q)
+        .map_err(|e| format!("{}", e))
+        .map(|fs_results| fs_results.into_iter().map(|r| FileResult { file: r.file.display().to_string(), matches: r.results.into_iter().map(|s| s.to_string()).collect() }).collect())
+}
+
+fn handle_find_at_ref<'repo,'req>(arena: &'repo FindRsItemArenas, workspace: &PhysicalWorkspace<'repo, 'req>, git_ref: &str, pattern: &str, query: &str) -> Result<Vec<FileResult>, String>
+where 'repo: 'req
+{
+    let glob = glob::Pattern::new(pattern).map_err(|e| format!("bad pattern: {}", e))?;
+    let q = Query::new(query).map_err(|e| format!("bad query: {}", e))?;
+    fs_find_at_ref(arena, workspace, git_ref, &glob, &q)
+        .map_err(|e| format!("{}", e))
+        .map(|fs_results| fs_results.into_iter().map(|r| FileResult { file: r.file.display().to_string(), matches: r.results.into_iter().map(|s| s.to_string()).collect() }).collect())
+}
+
+fn actor_loop(rx: std::sync::mpsc::Receiver<ActorRequest>) {
+    let arena_box = Box::new(FindRsItemArenas::new());
+    let mut workspace = PhysicalWorkspace::new(get_repo_root());
+    for msg in rx.iter() {
+        match msg {
+            ActorRequest::FindInWorktree { pattern, query, resp } => {
+                let arena_ref: &FindRsItemArenas = &arena_box;
+                let res = workspace.handle_request(|ws| handle_find_in_worktree(arena_ref, ws, &pattern, &query));
+                let _ = resp.send(res);
+            }
+            ActorRequest::FindAtRef { git_ref, pattern, query, resp } => {
+                let arena_ref: &FindRsItemArenas = &arena_box;
+                let res = workspace.handle_request(|ws| handle_find_at_ref(arena_ref, ws, &git_ref, &pattern, &query));
+                let _ = resp.send(res);
+            }
+        }
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("Starting find-rs-item MCP server...");
 
-    // Create a boxed arena and a yoked tuple (&arena, PhysicalWorkspace) tied to that arena.
-    let cart = Box::new(FindRsItemArenas::new());
-    let yoke = Yoke::attach_to_cart(cart, |_cart: &Box<FindRsItemArenas>| {
-        // The closure builds the yoked output that may borrow from the cart.
-        let arena_ref: &FindRsItemArenas = &_cart;
-        let ws = PhysicalWorkspace::new(get_repo_root());
-        (arena_ref, ws)
-    });
+    // Create an mpsc channel and spawn a single-threaded actor that owns the arena and workspace.
+    let (tx, rx) = channel::<ActorRequest>();
+    std::thread::spawn(move || actor_loop(rx));
 
-    let server = FindServer::new();
-    // Store the yoked workspace in the server for use by handlers
-    *server.yoked.lock().unwrap() = Some(yoke);
+    let server = FindServer::new(tx);
 
     // Print available tools and schemas for debugging
     eprintln!("Tool schemas:");
