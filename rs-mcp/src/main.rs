@@ -26,6 +26,7 @@ use tokio::sync::oneshot;
 use std::path::PathBuf;
 
 const DEFAULT_PATTERN_STR: &str = "**/*.rs";
+const ACTOR_MESSAGE_BUFFER_SIZE: usize = 16;
 
 /// Parameters for `find_in_worktree`.
 ///
@@ -272,7 +273,7 @@ fn actor_loop(mut rx: tokio::sync::mpsc::Receiver<ActorRequest>) {
             }
 
             // Receive next message; exit both loops if channel is closed.
-            let msg = match rx.blocking_recv() {
+            let msg = match rx.blocking_recv() {  // must be run external to tokio
                 Some(m) => m,
                 None => return,
             };
@@ -314,7 +315,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("Starting find-rs-item MCP server...");
 
     // Create an mpsc channel and spawn a single-threaded actor that owns the arena and workspace.
-    let (tx, rx) = tokio::sync::mpsc::channel::<ActorRequest>(1);
+    let (tx, rx) = tokio::sync::mpsc::channel::<ActorRequest>(ACTOR_MESSAGE_BUFFER_SIZE);
     // must use std::thread, not tokio task, because as tokio task the routine must be Send + Sync
     std::thread::spawn(move || actor_loop(rx));
 

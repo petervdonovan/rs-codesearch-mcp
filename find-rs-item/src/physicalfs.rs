@@ -2,6 +2,7 @@ use std::cell::{RefCell};
 use std::process::Command;
 
 use crate::fs::{InMemoryWorkspace, Workspace};
+use crate::full_sha::FullSha;
 use crate::FindRsItemArenas;
 
 /// Physical workspace backed by actual filesystem, with in-memory caching.
@@ -123,23 +124,28 @@ impl<'repo, 'request> PhysicalWorkspace<'repo, 'request> {
 
 impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace<'repo, 'request> {
     fn tracked_files_at_ref(&self, arena: &'repo FindRsItemArenas, git_ref: &str) -> Result<&'repo [std::path::PathBuf], crate::fs::WorkspaceError> {
-        if let Some(files) = self.cache.borrow_mut().cached_files.commits.get(git_ref) {
+        // Resolve the requested ref to a canonical full SHA and use that as the cache key.
+        let full = self.resolve_ref(arena, git_ref)?;
+        if let Some(files) = self.cache.borrow_mut().cached_files.commits.get(&full) {
             Ok(files.file_names_sorted())
         } else {
-            let tracked_files = self.get_tracked_files_at_ref(git_ref)
+            let full_hex = full.to_hex_string();
+            let tracked_files = self.get_tracked_files_at_ref(full_hex.as_str())
                 .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
             let ret = tracked_files; // we'll pass slice of PathBuf to from_files_lazy which will allocate
-            self.cache.borrow_mut().cached_files.commits.insert(git_ref.to_string(), crate::fs::FsState::from_files_lazy(arena, &ret));
+            self.cache.borrow_mut().cached_files.commits.insert(full.clone(), crate::fs::FsState::from_files_lazy(arena, &ret));
             self.tracked_files_at_ref(arena, git_ref)
         }
     }
 
     fn file_contents_at_ref(&self, arena: &'repo FindRsItemArenas, git_ref: &str, path: &'repo std::path::Path) -> Result<&'repo str, crate::fs::WorkspaceError> {
-        if let Some(files) = self.cache.borrow_mut().cached_files.commits.get_mut(git_ref) {
+        let full = self.resolve_ref(arena, git_ref)?;
+        if let Some(files) = self.cache.borrow_mut().cached_files.commits.get_mut(&full) {
             if let Some(file) = files.get_file_content(path) {
                 Ok(file)
             } else {
-                let content = self.read_file_content_at_ref(git_ref, path)
+                let full_hex = full.to_hex_string();
+                let content = self.read_file_content_at_ref(full_hex.as_str(), path)
                     .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
                 // store the content string in arena and return a &str
                 let stored = arena.str_alloc.alloc(content);
@@ -151,6 +157,28 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
             self.tracked_files_at_ref(arena, git_ref)?;
             self.file_contents_at_ref(arena, git_ref, path)
         }
+    }
+
+    fn resolve_ref(&self, _arena: &'repo FindRsItemArenas, git_ref: &str) -> Result<FullSha, crate::fs::WorkspaceError> {
+        // If it already looks like a full SHA, validate and return it.
+        if git_ref.len() == 40 && git_ref.chars().all(|c| c.is_ascii_hexdigit()) {
+            return <FullSha as std::str::FromStr>::from_str(git_ref).map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e });
+        }
+
+        // Use `git rev-parse --verify` to resolve the ref (accepts prefixes/branches/HEAD).
+        let output = Command::new("git")
+            .args(["rev-parse", "--verify", git_ref])
+            .current_dir(&self.repo_root)
+            .output()
+            .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
+
+        if !output.status.success() {
+            return Err(crate::fs::WorkspaceError::GitRefNotFound { git_ref: git_ref.to_string() });
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let resolved = stdout.trim();
+    <FullSha as std::str::FromStr>::from_str(resolved).map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e })
     }
 
     fn tracked_files_in_worktree(&self, arena: &'request FindRsItemArenas) -> Result<&'request [std::path::PathBuf], crate::fs::WorkspaceError> {

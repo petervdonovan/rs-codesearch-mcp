@@ -4,6 +4,7 @@ use crate::FindRsItemArenas;
 use thiserror::Error;
 
 use crate::{Query, SearchResult};
+use crate::full_sha::FullSha;
 
 /// Search for items matching a query in all Rust files at a specific git ref, 
 /// recursively within the given glob pattern.
@@ -263,6 +264,12 @@ pub trait Workspace<'repo: 'request, 'request> {
     fn tracked_files_in_worktree(&self, arena: &'request FindRsItemArenas) -> Result<&'request [std::path::PathBuf], WorkspaceError>;
     /// Get file contents in current worktree, allocated in the request arena.
     fn file_contents_in_worktree(&self, arena: &'request FindRsItemArenas, path: &'request std::path::Path) -> Result<&'request str, WorkspaceError>;
+
+    /// Resolve an arbitrary git ref (branch name, HEAD, or SHA prefix) into a
+    /// canonical full SHA. Implementations that can call out to `git` should
+    /// perform the resolution there; in-memory/mock implementations may resolve
+    /// prefixes against their cached keys.
+    fn resolve_ref(&self, arena: &'repo FindRsItemArenas, git_ref: &str) -> Result<FullSha, WorkspaceError>;
 }
 
 /// Represents either a specific git ref or the current worktree state.
@@ -271,10 +278,12 @@ pub enum MaybeGitRef<'a> {
     CurrentWorktree,
 }
 
-/// Cache of historical filesystem states, keyed by git commit hash.
+// FullSha is provided by `crate::full_sha` and represents a fixed-size 20-byte SHA.
+
+/// Cache of historical filesystem states, keyed by canonical full git SHAs.
 #[derive(Default)]
 pub(crate) struct History<'a> {
-    pub(crate) commits: HashMap<String, FsState<'a>>,
+    pub(crate) commits: HashMap<FullSha, FsState<'a>>,
 }
 
 /// Snapshot of filesystem state with cached file contents.
@@ -354,7 +363,9 @@ struct MockWorkspace<'repo, 'request>(InMemoryWorkspace<'repo, 'request>);
 #[cfg(test)]
 impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'repo, 'request> {
     fn tracked_files_at_ref(&self, _arena: &'repo FindRsItemArenas, git_ref: &str) -> Result<&'repo [std::path::PathBuf], WorkspaceError> {
-        if let Some(state) = self.0.cached_files.commits.get(git_ref) {
+        // Resolve the ref to a full SHA and look it up in the history cache.
+        let full = self.resolve_ref(_arena, git_ref)?;
+        if let Some(state) = self.0.cached_files.commits.get(&full) {
             Ok(state.file_names_sorted)
         } else {
             Err(WorkspaceError::GitRefNotFound { git_ref: git_ref.to_string() })
@@ -362,7 +373,8 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'re
     }
 
     fn file_contents_at_ref(&self, _arena: &'repo FindRsItemArenas, git_ref: &str, path: &std::path::Path) -> Result<&'repo str, WorkspaceError> {
-        if let Some(state) = self.0.cached_files.commits.get(git_ref) {
+        let full = self.resolve_ref(_arena, git_ref)?;
+        if let Some(state) = self.0.cached_files.commits.get(&full) {
             if let Some(content) = state.cached_files.get(path) {
                 Ok(content)
             } else {
@@ -394,6 +406,27 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'re
             }
         } else {
             Err(WorkspaceError::FileNotFound { path: "worktree".into() })
+        }
+    }
+
+    fn resolve_ref(&self, _arena: &'repo FindRsItemArenas, git_ref: &str) -> Result<FullSha, WorkspaceError> {
+        // If git_ref looks like a full 40-char hex, accept it directly.
+        if git_ref.len() == 40 && git_ref.chars().all(|c| c.is_ascii_hexdigit()) {
+            return <FullSha as std::str::FromStr>::from_str(git_ref).map_err(|e| WorkspaceError::GitOperationFailed { message: e });
+        }
+
+        // Otherwise attempt to match it as a prefix against our stored keys.
+        let mut matches: Vec<&FullSha> = Vec::new();
+        for key in self.0.cached_files.commits.keys() {
+            if key.starts_with_prefix(git_ref) {
+                matches.push(key);
+            }
+        }
+
+        match matches.len() {
+            1 => Ok(*matches[0]),
+            0 => Err(WorkspaceError::GitRefNotFound { git_ref: git_ref.to_string() }),
+            _ => Err(WorkspaceError::GitOperationFailed { message: format!("Ambiguous ref '{}': matches {} candidates", git_ref, matches.len()) }),
         }
     }
 }
@@ -525,7 +558,10 @@ impl MyStruct {
         let old_state = FsState::from_files_eager(repo_arena, &historical_files);
 
         let mut history = History::default();
-        history.commits.insert("abc123".to_string(), old_state);
+        // Use a dummy but valid 40-char hex string for the canonical SHA key in tests.
+        let dummy_full = <FullSha as std::str::FromStr>::from_str("0123456789abcdef0123456789abcdef01234567")
+            .map_err(|e| WorkspaceError::GitOperationFailed { message: e }).unwrap();
+        history.commits.insert(dummy_full, old_state);
 
         MockWorkspace(InMemoryWorkspace {
             current_state: Some(current_state),
@@ -601,10 +637,11 @@ impl User {
         };
         
         let search_pattern = glob::Pattern::new("src/**").unwrap();
+        // Use a prefix of the canonical dummy SHA used in the history map above.
         let results = fs_find_at_ref(
             &repo_arena,
             &workspace,
-            "abc123",
+            "0123456",
             &search_pattern,
             &query
         ).unwrap();

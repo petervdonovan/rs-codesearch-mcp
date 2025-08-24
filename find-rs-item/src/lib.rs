@@ -3,6 +3,7 @@ use syn::visit::Visit;
 mod display;
 pub mod fs;
 pub mod physicalfs;
+pub mod full_sha;
 mod arenas;
 pub use arenas::FindRsItemArenas;
 
