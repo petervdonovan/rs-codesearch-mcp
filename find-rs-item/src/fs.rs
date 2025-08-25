@@ -364,6 +364,47 @@ pub(crate) struct History<'a> {
     pub(crate) commits: HashMap<FullSha, FsState<'a>>,
 }
 
+/// Shared helper that implements the cache-first resolution logic for git refs.
+///
+/// The caller supplies a `run_git` callback that performs the actual git
+/// invocation (e.g., `git rev-parse`) and returns the resolved full-hex
+/// string. This keeps subprocess/git-specific code outside the shared logic.
+pub(crate) fn resolve_ref_common<'repo, F>(
+    cache: &RefCell<History<'repo>>,
+    git_ref: &str,
+    mut run_git: F,
+) -> Result<FullSha, WorkspaceError>
+where
+    F: FnMut(&str) -> Result<String, WorkspaceError>,
+{
+    // If it already looks like a full SHA, validate and return it.
+    if git_ref.len() == 40 && git_ref.chars().all(|c| c.is_ascii_hexdigit()) {
+        return <FullSha as std::str::FromStr>::from_str(git_ref)
+            .map_err(|e| WorkspaceError::GitOperationFailed { message: e });
+    }
+
+    // If this looks like a hex prefix and is at least 5 hex chars long,
+    // attempt a cache-only resolution using known commit SHAs to avoid calling
+    // out to `git` when possible.
+    if git_ref.len() >= 5 && git_ref.chars().all(|c| c.is_ascii_hexdigit()) {
+        let mut matches: Vec<FullSha> = Vec::new();
+        for key in cache.borrow().commits.keys() {
+            if let Ok(true) = key.matches_prefix_nibbles(git_ref) {
+                matches.push(*key);
+            }
+        }
+        if matches.len() == 1 {
+            return Ok(matches[0]);
+        }
+        // If 0 or >1 matches, fall through to git to be correct.
+    }
+
+    // Delegate to provider-specific git invocation.
+    let resolved = run_git(git_ref)?;
+    <FullSha as std::str::FromStr>::from_str(resolved.trim())
+        .map_err(|e| WorkspaceError::GitOperationFailed { message: e })
+}
+
 /// Snapshot of filesystem state with cached file contents.
 #[derive(Default)]
 pub(crate) struct FsState<'a> {
@@ -592,25 +633,11 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'re
 
 
     fn resolve_ref(&self, _arena: &'repo FindRsItemArenas, git_ref: &str) -> Result<FullSha, WorkspaceError> {
-        // If git_ref looks like a full 40-char hex, accept it directly.
-        if git_ref.len() == 40 && git_ref.chars().all(|c| c.is_ascii_hexdigit()) {
-            return <FullSha as std::str::FromStr>::from_str(git_ref).map_err(|e| WorkspaceError::GitOperationFailed { message: e });
-        }
-
-        // Otherwise attempt to match it as a prefix against our stored keys using nibble comparison.
-        let mut matches: Vec<&FullSha> = Vec::new();
-        let cached = self.0.cached_files.borrow();
-        for key in cached.commits.keys() {
-            if let Ok(true) = key.matches_prefix_nibbles(git_ref) {
-                matches.push(key);
-            }
-        }
-
-        match matches.len() {
-            1 => Ok(*matches[0]),
-            0 => Err(WorkspaceError::GitRefNotFound { git_ref: git_ref.to_string() }),
-            _ => Err(WorkspaceError::GitOperationFailed { message: format!("Ambiguous ref '{}': matches {} candidates", git_ref, matches.len()) }),
-        }
+        // Delegate to shared resolver using our cached history and a no-op git runner
+        crate::fs::resolve_ref_common(&self.0.cached_files, git_ref, |_r| {
+            // Mock workspace cannot run git; if not resolved from cache, return error
+            Err(WorkspaceError::GitRefNotFound { git_ref: git_ref.to_string() })
+        })
     }
 
     fn crate_name_at_ref(&self, _arena: &'repo FindRsItemArenas, git_ref: &str, path: &'repo std::path::Path) -> Option<&'repo syn::Ident> {

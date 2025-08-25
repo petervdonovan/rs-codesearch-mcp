@@ -33,36 +33,23 @@ impl<'repo, 'request> FsProvider<'repo> for PhysicalWorkspace<'repo, 'request> {
     }
 
     fn resolve_ref_provider(&self, git_ref: &str) -> Result<FullSha, crate::fs::WorkspaceError> {
-        // replicate the necessary logic to call git rev-parse here without needing arena lifetimes
-        if git_ref.len() == 40 && git_ref.chars().all(|c| c.is_ascii_hexdigit()) {
-            return <FullSha as std::str::FromStr>::from_str(git_ref).map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e });
-        }
+        // Delegate shared resolution logic but keep the git subprocess invocation
+        // confined to this PhysicalWorkspace implementation.
+        crate::fs::resolve_ref_common(&self.cache.borrow().cached_files, git_ref, |r| {
+            // run git rev-parse and return the resolved hex string
+            let output = Command::new("git")
+                .args(["rev-parse", "--verify", r])
+                .current_dir(&self.repo_root)
+                .output()
+                .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
 
-        if git_ref.len() >= 5 && git_ref.chars().all(|c| c.is_ascii_hexdigit()) {
-            let mut matches: Vec<FullSha> = Vec::new();
-            for key in self.cache.borrow().cached_files.borrow().commits.keys() {
-                if let Ok(true) = key.matches_prefix_nibbles(git_ref) {
-                    matches.push(*key);
-                }
+            if !output.status.success() {
+                return Err(crate::fs::WorkspaceError::GitRefNotFound { git_ref: r.to_string() });
             }
-            if matches.len() == 1 {
-                return Ok(matches[0]);
-            }
-        }
 
-        let output = Command::new("git")
-            .args(["rev-parse", "--verify", git_ref])
-            .current_dir(&self.repo_root)
-            .output()
-            .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
-
-        if !output.status.success() {
-            return Err(crate::fs::WorkspaceError::GitRefNotFound { git_ref: git_ref.to_string() });
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let resolved = stdout.trim();
-        <FullSha as std::str::FromStr>::from_str(resolved).map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e })
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            Ok(stdout.to_string())
+        })
     }
 }
 
@@ -252,42 +239,9 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
     }
 
     fn resolve_ref(&self, _arena: &'repo FindRsItemArenas, git_ref: &str) -> Result<FullSha, crate::fs::WorkspaceError> {
-        // If it already looks like a full SHA, validate and return it.
-        if git_ref.len() == 40 && git_ref.chars().all(|c| c.is_ascii_hexdigit()) {
-            return <FullSha as std::str::FromStr>::from_str(git_ref).map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e });
-        }
-
-        // If this looks like a hex prefix and is at least 5 hex chars long, we can
-        // attempt a cache-only resolution using known commit SHAs to avoid calling
-        // out to `git`. With ~1000 commits, a 5-hex-char prefix gives sufficiently
-        // low collision probability (< 1/1000) to be safe as a heuristic.
-        if git_ref.len() >= 5 && git_ref.chars().all(|c| c.is_ascii_hexdigit()) {
-            let mut matches: Vec<FullSha> = Vec::new();
-            for key in self.cache.borrow().cached_files.borrow().commits.keys() {
-                if let Ok(true) = key.matches_prefix_nibbles(git_ref) {
-                    matches.push(*key);
-                }
-            }
-            if matches.len() == 1 {
-                return Ok(matches[0]);
-            }
-            // If 0 or >1 matches, fall through to git to be correct.
-        }
-
-        // Use `git rev-parse --verify` to resolve the ref (accepts prefixes/branches/HEAD).
-        let output = Command::new("git")
-            .args(["rev-parse", "--verify", git_ref])
-            .current_dir(&self.repo_root)
-            .output()
-            .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
-
-        if !output.status.success() {
-            return Err(crate::fs::WorkspaceError::GitRefNotFound { git_ref: git_ref.to_string() });
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let resolved = stdout.trim();
-    <FullSha as std::str::FromStr>::from_str(resolved).map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e })
+    // Delegate the cache/prefix resolution to the shared helper via the provider
+    // so only the provider's git-runner contains subprocess-specific code.
+    self.resolve_ref_provider(git_ref)
     }
 
     fn tracked_files_in_worktree(&self, arena: &'request FindRsItemArenas) -> Result<&'request [std::path::PathBuf], crate::fs::WorkspaceError> {
