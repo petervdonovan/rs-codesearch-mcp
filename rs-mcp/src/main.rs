@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use find_rs_item::FindRsItemArenas;
 use find_rs_item::fs::{fs_find_at_ref, fs_find_in_worktree};
-use find_rs_item::{Query, physicalfs::PhysicalWorkspace};
+use find_rs_item::{Query, workspace_cached::Workspace, fs_providers::PhysicalFs};
 extern crate stats_alloc;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region};
 use tokio::sync::oneshot;
@@ -170,7 +170,7 @@ fn get_repo_root() -> PathBuf {
 
 fn handle_find_in_worktree<'repo, 'req>(
     arena: &'repo FindRsItemArenas,
-    workspace: &PhysicalWorkspace<'repo, 'req>,
+    workspace: &'repo Workspace<'repo, PhysicalFs>,
     pattern: &str,
     query: &str,
 ) -> Result<Vec<FileResult>, String>
@@ -194,7 +194,7 @@ where
 
 fn handle_find_at_ref<'repo, 'req>(
     arena: &'repo FindRsItemArenas,
-    workspace: &PhysicalWorkspace<'repo, 'req>,
+    workspace: &'repo Workspace<'repo, PhysicalFs>,
     git_ref: &str,
     pattern: &str,
     query: &str,
@@ -231,7 +231,7 @@ fn actor_loop(mut rx: tokio::sync::mpsc::Receiver<ActorRequest>) {
     // Outer loop: create a fresh arena (and a workspace tied to it) each iteration.
     // Inner loop processes requests until eviction decides we should recreate the arena.
     loop {
-        let mut workspace = PhysicalWorkspace::new(get_repo_root());
+    let workspace = Workspace::new(PhysicalFs::new(get_repo_root()));
         let arena_box = Box::new(FindRsItemArenas::new());
 
         loop {
@@ -265,8 +265,7 @@ fn actor_loop(mut rx: tokio::sync::mpsc::Receiver<ActorRequest>) {
                             "allocator memory pressure exceeded (pressure={} > {}), clearing caches and recreating arena",
                             pressure, limit
                         );
-                        workspace.clear_repo_cache();
-                        // break inner loop to drop arena_box and create a fresh one
+                        // break inner loop to drop arena and workspace; next iteration will create fresh ones
                         break;
                     }
                 }
@@ -286,9 +285,7 @@ fn actor_loop(mut rx: tokio::sync::mpsc::Receiver<ActorRequest>) {
                     resp,
                 } => {
                     let arena_ref: &FindRsItemArenas = &arena_box;
-                    let res = workspace.handle_request(|ws| {
-                        handle_find_in_worktree(arena_ref, ws, &pattern, &query)
-                    });
+                    let res = handle_find_in_worktree(arena_ref, &workspace, &pattern, &query);
                     let _ = resp.send(res);
                 }
                 ActorRequest::FindAtRef {
@@ -298,9 +295,7 @@ fn actor_loop(mut rx: tokio::sync::mpsc::Receiver<ActorRequest>) {
                     resp,
                 } => {
                     let arena_ref: &FindRsItemArenas = &arena_box;
-                    let res = workspace.handle_request(|ws| {
-                        handle_find_at_ref(arena_ref, ws, &git_ref, &pattern, &query)
-                    });
+                    let res = handle_find_at_ref(arena_ref, &workspace, &git_ref, &pattern, &query);
                     let _ = resp.send(res);
                 }
             }

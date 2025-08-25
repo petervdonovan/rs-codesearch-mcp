@@ -2,9 +2,10 @@ use syn::visit::Visit;
 
 mod display;
 pub mod fs;
-pub mod physicalfs;
 pub mod full_sha;
 pub mod fs_provider;
+pub mod fs_providers;
+pub mod workspace_cached;
 mod arenas;
 pub use arenas::FindRsItemArenas;
 

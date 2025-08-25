@@ -1,3 +1,5 @@
 .vscode/
+.github/
 target/
 todo.md
+plan.md
