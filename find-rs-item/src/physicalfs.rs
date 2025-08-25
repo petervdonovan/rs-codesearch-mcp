@@ -126,30 +126,34 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
     fn tracked_files_at_ref(&self, arena: &'repo FindRsItemArenas, git_ref: &str) -> Result<&'repo [std::path::PathBuf], crate::fs::WorkspaceError> {
         // Resolve the requested ref to a canonical full SHA and use that as the cache key.
         let full = self.resolve_ref(arena, git_ref)?;
-        if let Some(files) = self.cache.borrow_mut().cached_files.commits.get(&full) {
-            Ok(files.file_names_sorted())
-        } else {
-            let full_hex = full.to_hex_string();
-            let tracked_files = self.get_tracked_files_at_ref(full_hex.as_str())
-                .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
-            let ret = tracked_files; // we'll pass slice of PathBuf to from_files_lazy which will allocate
-            self.cache.borrow_mut().cached_files.commits.insert(full.clone(), crate::fs::FsState::from_files_lazy(arena, &ret));
-            self.tracked_files_at_ref(arena, git_ref)
+        {
+            let cache_borrow = self.cache.borrow();
+            let cached_files = cache_borrow.cached_files.borrow();
+            if let Some(files) = cached_files.commits.get(&full) {
+                return Ok(files.file_names_sorted());
+            }
         }
+        let full_hex = full.to_hex_string();
+        let tracked_files = self.get_tracked_files_at_ref(full_hex.as_str())
+            .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
+        let ret = tracked_files; // we'll pass slice of PathBuf to from_files_lazy which will allocate
+        self.cache.borrow_mut().cached_files.borrow_mut().commits.insert(full.clone(), crate::fs::FsState::from_files_lazy(arena, &ret));
+        self.tracked_files_at_ref(arena, git_ref)
     }
 
     fn file_contents_at_ref(&self, arena: &'repo FindRsItemArenas, git_ref: &str, path: &'repo std::path::Path) -> Result<&'repo syn::File, crate::fs::WorkspaceError> {
         let full = self.resolve_ref(arena, git_ref)?;
         // Ensure we have an FsState entry
-        if self.cache.borrow().cached_files.commits.get(&full).is_none() {
+        if self.cache.borrow().cached_files.borrow().commits.get(&full).is_none() {
             let full_hex = full.to_hex_string();
             let tracked_files = self.get_tracked_files_at_ref(full_hex.as_str())
                 .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
-            self.cache.borrow_mut().cached_files.commits.insert(full.clone(), crate::fs::FsState::from_files_lazy(arena, &tracked_files));
+            self.cache.borrow_mut().cached_files.borrow_mut().commits.insert(full.clone(), crate::fs::FsState::from_files_lazy(arena, &tracked_files));
         }
 
         let mut cache_ref = self.cache.borrow_mut();
-        let state = cache_ref.cached_files.commits.get_mut(&full).unwrap();
+        let mut cached_files_mut = cache_ref.cached_files.borrow_mut();
+        let state = cached_files_mut.commits.get_mut(&full).unwrap();
 
         if let Some(parsed) = state.get_parsed_file(path) {
             return Ok(parsed);
@@ -198,7 +202,7 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
         // low collision probability (< 1/1000) to be safe as a heuristic.
         if git_ref.len() >= 5 && git_ref.chars().all(|c| c.is_ascii_hexdigit()) {
             let mut matches: Vec<FullSha> = Vec::new();
-            for key in self.cache.borrow().cached_files.commits.keys() {
+            for key in self.cache.borrow().cached_files.borrow().commits.keys() {
                 if let Ok(true) = key.matches_prefix_nibbles(git_ref) {
                     matches.push(*key);
                 }
@@ -226,29 +230,32 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
     }
 
     fn tracked_files_in_worktree(&self, arena: &'request FindRsItemArenas) -> Result<&'request [std::path::PathBuf], crate::fs::WorkspaceError> {
-        if let Some(files) = &self.cache.borrow().current_state {
-            Ok(files.file_names_sorted())
-        } else {
-            let tracked_files = self.get_tracked_files()
-                .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
-            let new_state = crate::fs::FsState::from_files_lazy(arena, &tracked_files);
-            let result = new_state.file_names_sorted();
-            let _ = self.cache.borrow_mut().current_state.insert(new_state);
-            Ok(result)
+        {
+            let cache_borrow = self.cache.borrow();
+            if let Some(files) = &*cache_borrow.current_state.borrow() {
+                return Ok(files.file_names_sorted());
+            }
         }
+        let tracked_files = self.get_tracked_files()
+            .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
+        let new_state = crate::fs::FsState::from_files_lazy(arena, &tracked_files);
+        let result = new_state.file_names_sorted();
+        self.cache.borrow_mut().current_state.borrow_mut().insert(new_state);
+        Ok(result)
     }
 
     fn file_contents_in_worktree(&self, arena: &'request FindRsItemArenas, path: &'request std::path::Path) -> Result<&'request syn::File, crate::fs::WorkspaceError> {
         // Ensure current_state exists
-        if self.cache.borrow().current_state.is_none() {
+        if self.cache.borrow().current_state.borrow().is_none() {
             let tracked_files = self.get_tracked_files()
                 .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
             let new_state = crate::fs::FsState::from_files_lazy(arena, &tracked_files);
-            let _ = self.cache.borrow_mut().current_state.insert(new_state);
+            self.cache.borrow_mut().current_state.borrow_mut().insert(new_state);
         }
 
         let mut cache_ref = self.cache.borrow_mut();
-        let state = cache_ref.current_state.as_mut().unwrap();
+        let mut current_state_mut = cache_ref.current_state.borrow_mut();
+        let state = current_state_mut.as_mut().unwrap();
 
         if let Some(parsed) = state.get_parsed_file(path) {
             return Ok(parsed);
@@ -281,6 +288,227 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
         } else {
             Err(crate::fs::WorkspaceError::IoError { source: std::io::Error::other("failed to parse worktree file") })
         }
+    }
+
+    fn crate_name_at_ref(&self, arena: &'repo FindRsItemArenas, git_ref: &str, path: &'repo std::path::Path) -> Option<&'repo syn::Ident> {
+        // Resolve the canonical full sha and look up state
+        let full = match self.resolve_ref(arena, git_ref) {
+            Ok(s) => s,
+            Err(_) => return None,
+        };
+
+        // Ensure an FsState exists for this commit
+        if self.cache.borrow().cached_files.borrow().commits.get(&full).is_none() {
+            // Populate the file list lazily
+            if let Ok(tracked) = self.get_tracked_files_at_ref(full.to_hex_string().as_str()) {
+                self.cache.borrow_mut().cached_files.borrow_mut().commits.insert(full.clone(), crate::fs::FsState::from_files_lazy(arena, &tracked));
+            } else {
+                return None;
+            }
+        }
+
+        let mut cache_ref = self.cache.borrow_mut();
+        let mut cached_files_mut = cache_ref.cached_files.borrow_mut();
+        let state = cached_files_mut.commits.get_mut(&full).unwrap();
+
+        // If there's already a crate ident in FsState reachable from path, return it
+        if let Some(id) = state.get_crate_ident(path) {
+            return Some(id);
+        }
+
+        // Otherwise compute crate name by walking up to src/Cargo.toml and parse if present
+        // Attempt to read Cargo.toml from git at this ref
+        let maybe_crate_dir = path.parent().map(|p| p.to_path_buf()).or_else(|| Some(std::path::PathBuf::from("")));
+        // Try to find Cargo.toml in parent dirs of the file
+        let mut current = path;
+        while let Some(parent) = current.parent() {
+            if parent.join("Cargo.toml").to_str().is_some() {
+                // Try to read Cargo.toml at ref
+                if let Ok(content) = self.read_file_content_at_ref(full.to_hex_string().as_str(), &parent.join("Cargo.toml")) {
+                    if let Ok(parsed_toml) = toml::from_str::<toml::Table>(&content) {
+                        if let Some(package) = parsed_toml.get("package") {
+                            if let Some(name_val) = package.get("name") {
+                                if let Some(name_str) = name_val.as_str() {
+                                    let ident_name = name_str.replace("-", "_");
+                                    let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
+                                    let allocated_ident = arena.syn_ident.alloc(ident);
+                                    // key by directory containing Cargo.toml
+                                    let crate_dir_key = parent.to_path_buf();
+                                    state.put_crate_ident(crate_dir_key.as_path(), allocated_ident);
+                                    return Some(allocated_ident);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            current = parent;
+        }
+
+        // Fallback to directory name of the crate root (parent of src) if present
+        if let Some(src_parent) = path.parent().and_then(|p| if p.file_name() == Some(std::ffi::OsStr::new("src")) { p.parent() } else { None }) {
+            if let Some(crate_name) = src_parent.file_name().and_then(|s| s.to_str()) {
+                let ident_name = crate_name.replace("-", "_");
+                let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
+                let allocated_ident = arena.syn_ident.alloc(ident);
+                state.put_crate_ident(src_parent, allocated_ident);
+                return Some(allocated_ident);
+            }
+        }
+
+        None
+    }
+
+    fn crate_name_in_worktree(&self, arena: &'request FindRsItemArenas, path: &'request std::path::Path) -> Option<&'request syn::Ident> {
+        // Ensure current_state exists
+        if self.cache.borrow().current_state.borrow().is_none() {
+            if let Ok(tracked) = self.get_tracked_files() {
+                let new_state = crate::fs::FsState::from_files_lazy(arena, &tracked);
+                self.cache.borrow_mut().current_state.borrow_mut().insert(new_state);
+            } else {
+                return None;
+            }
+        }
+
+        let mut cache_ref = self.cache.borrow_mut();
+        let mut current_state_mut = cache_ref.current_state.borrow_mut();
+        let state = current_state_mut.as_mut().unwrap();
+
+        if let Some(id) = state.get_crate_ident(path) {
+            return Some(id);
+        }
+
+        // Try to find Cargo.toml on disk in parent dirs
+        let mut current = path;
+        while let Some(parent) = current.parent() {
+            let cargo = parent.join("Cargo.toml");
+            if cargo.exists() {
+                if let Ok(content) = std::fs::read_to_string(&cargo) {
+                    if let Ok(parsed_toml) = toml::from_str::<toml::Table>(&content) {
+                        if let Some(package) = parsed_toml.get("package") {
+                            if let Some(name_val) = package.get("name") {
+                                if let Some(name_str) = name_val.as_str() {
+                                    let ident_name = name_str.replace("-", "_");
+                                    let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
+                                    let allocated_ident = arena.syn_ident.alloc(ident);
+                                    state.put_crate_ident(parent, allocated_ident);
+                                    return Some(allocated_ident);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            current = parent;
+        }
+
+        // Fallback to parent of src directory name
+        if let Some(src_parent) = path.parent().and_then(|p| if p.file_name() == Some(std::ffi::OsStr::new("src")) { p.parent() } else { None }) {
+            if let Some(crate_name) = src_parent.file_name().and_then(|s| s.to_str()) {
+                let ident_name = crate_name.replace("-", "_");
+                let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
+                let allocated_ident = arena.syn_ident.alloc(ident);
+                state.put_crate_ident(src_parent, allocated_ident);
+                return Some(allocated_ident);
+            }
+        }
+
+        None
+    }
+
+    fn module_ident_at_ref(&self, arena: &'repo FindRsItemArenas, git_ref: &str, path: &'repo std::path::Path) -> Option<&'repo syn::Ident> {
+        // Resolve full sha and ensure state exists
+        let full = match self.resolve_ref(arena, git_ref) {
+            Ok(s) => s,
+            Err(_) => return None,
+        };
+
+        if self.cache.borrow().cached_files.borrow().commits.get(&full).is_none() {
+            if let Ok(tracked) = self.get_tracked_files_at_ref(full.to_hex_string().as_str()) {
+                self.cache.borrow_mut().cached_files.borrow_mut().commits.insert(full.clone(), crate::fs::FsState::from_files_lazy(arena, &tracked));
+            } else {
+                return None;
+            }
+        }
+
+        let mut cache_ref = self.cache.borrow_mut();
+        let mut cached_files_mut = cache_ref.cached_files.borrow_mut();
+        let state = cached_files_mut.commits.get_mut(&full).unwrap();
+
+        if let Some(id) = state.get_module_ident(path) {
+            return Some(id);
+        }
+
+        // Compute module ident from file name or parent directory
+        // Reuse simple logic: lib.rs/mod.rs -> None, else stem or directory name
+        if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+            if fname != "lib.rs" && fname != "mod.rs" {
+                if let Some(stem) = fname.strip_suffix(".rs") {
+                    let ident_name = stem.replace("-", "_");
+                    let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
+                    let allocated = arena.syn_ident.alloc(ident);
+                    state.put_module_ident(path, allocated);
+                    return Some(allocated);
+                }
+            }
+        }
+
+        if path.is_dir() {
+            if let Some(dir_name) = path.file_name().and_then(|s| s.to_str()) {
+                let ident_name = dir_name.replace("-", "_");
+                let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
+                let allocated = arena.syn_ident.alloc(ident);
+                state.put_module_ident(path, allocated);
+                return Some(allocated);
+            }
+        }
+
+        None
+    }
+
+    fn module_ident_in_worktree(&self, arena: &'request FindRsItemArenas, path: &'request std::path::Path) -> Option<&'request syn::Ident> {
+        // Ensure current_state exists
+        if self.cache.borrow().current_state.borrow().is_none() {
+            if let Ok(tracked) = self.get_tracked_files() {
+                let new_state = crate::fs::FsState::from_files_lazy(arena, &tracked);
+                self.cache.borrow_mut().current_state.borrow_mut().insert(new_state);
+            } else {
+                return None;
+            }
+        }
+
+        let mut cache_ref = self.cache.borrow_mut();
+        let mut current_state_mut = cache_ref.current_state.borrow_mut();
+        let state = current_state_mut.as_mut().unwrap();
+
+        if let Some(id) = state.get_module_ident(path) {
+            return Some(id);
+        }
+
+        // Compute module ident from file/directory name
+        if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+            if fname != "lib.rs" && fname != "mod.rs" {
+                if let Some(stem) = fname.strip_suffix(".rs") {
+                    let ident_name = stem.replace("-", "_");
+                    let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
+                    let allocated = arena.syn_ident.alloc(ident);
+                    state.put_module_ident(path, allocated);
+                    return Some(allocated);
+                }
+            }
+        }
+
+        if path.is_dir() {
+            if let Some(dir_name) = path.file_name().and_then(|s| s.to_str()) {
+                let ident_name = dir_name.replace("-", "_");
+                let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
+                let allocated = arena.syn_ident.alloc(ident);
+                state.put_module_ident(path, allocated);
+                return Some(allocated);
+            }
+        }
+
+        None
     }
 
     // file_text_at_ref removed: raw text caching not used

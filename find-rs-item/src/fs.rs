@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::cell::RefCell;
 
 use crate::FindRsItemArenas;
 use thiserror::Error;
@@ -26,6 +27,9 @@ pub fn fs_find_at_ref<'repo: 'request, 'request>(repo_arena: &'repo FindRsItemAr
         |path: &std::path::PathBuf| -> Result<Option<&'repo syn::Ident>, WorkspaceError> {
             Ok(repo.crate_name_at_ref(repo_arena, git_ref, path.as_path()))
         },
+        |path: &std::path::PathBuf| -> Result<Option<&'repo syn::Ident>, WorkspaceError> {
+            Ok(repo.module_ident_at_ref(repo_arena, git_ref, path.as_path()))
+        },
     )?;
 
     Ok(results)
@@ -43,6 +47,9 @@ pub fn fs_find_in_worktree<'repo: 'request, 'request>(req_arena: &'request FindR
         |path: &std::path::PathBuf| -> Result<Option<&'request syn::Ident>, WorkspaceError> {
             Ok(repo.crate_name_in_worktree(req_arena, path.as_path()))
         },
+        |path: &std::path::PathBuf| -> Result<Option<&'request syn::Ident>, WorkspaceError> {
+            Ok(repo.module_ident_in_worktree(req_arena, path.as_path()))
+        },
     )?;
 
     Ok(results)
@@ -50,18 +57,20 @@ pub fn fs_find_in_worktree<'repo: 'request, 'request>(req_arena: &'request FindR
 
 /// Generic helper function for filesystem search operations.
 /// Takes closures to abstract over different file retrieval strategies.
-fn fs_find_impl<'arena, GetFiles, GetContent, GetCrate>(
-    arena: &'arena FindRsItemArenas,
+fn fs_find_impl<'arena, GetFiles, GetContent, GetCrate, GetModule>(
+    _arena: &'arena FindRsItemArenas,
     glob: &glob::Pattern,
     query: &Query,
     get_files: GetFiles,
     get_content: GetContent,
     get_crate: GetCrate,
+    get_module: GetModule,
 ) -> Result<Vec<FsSearchResult<'arena>>, WorkspaceError>
 where
     GetFiles: FnOnce() -> Result<&'arena [std::path::PathBuf], WorkspaceError>,
     GetContent: Fn(&'arena std::path::PathBuf) -> Result<&'arena syn::File, WorkspaceError>,
     GetCrate: Fn(&'arena std::path::PathBuf) -> Result<Option<&'arena syn::Ident>, WorkspaceError>,
+    GetModule: Fn(&'arena std::path::PathBuf) -> Result<Option<&'arena syn::Ident>, WorkspaceError>,
 {
     let mut results = Vec::new();
     
@@ -94,27 +103,29 @@ where
             // Ask the workspace for the crate ident for this file. The workspace
             // may compute it by looking for a Cargo.toml in parent dirs and may
             // update its internal caches while doing so.
-            match get_crate(file_path) {
-                Ok(Some(id)) => {
-                    let crate_entry = crate::StackEntry::Crate { snake_name: id };
-                    initial_context.push(crate_entry);
-                }
-                _ => {
-                    // Fallback: guess crate ident from directory/file name
-                    if let Some(crate_ident) = crate_snake_case_ident(file_path, &|_: &std::path::Path| None) {
-                        let crate_ident_ref = arena.syn_ident.alloc(crate_ident);
-                        let crate_entry = crate::StackEntry::Crate { snake_name: crate_ident_ref };
-                        initial_context.push(crate_entry);
-                    }
-                }
+            // Ask the workspace for the crate ident for this file. The workspace
+            // may compute it by looking for a Cargo.toml in parent dirs and may
+            // update its internal caches while doing so. Allocation and caching
+            // of crate idents must happen inside the workspace implementation so
+            // repeated lookups don't re-allocate; therefore we do not perform any
+            // fallback allocation here.
+            if let Ok(Some(id)) = get_crate(file_path) {
+                let crate_entry = crate::StackEntry::Crate { snake_name: id };
+                initial_context.push(crate_entry);
             }
             
             // Add file module context if this file creates a module (None for lib.rs and mod.rs)
-            if let Some(mod_ident) = mod_snake_case_ident_simple(file_path) {
-                let mod_ident_ref = arena.syn_ident.alloc(mod_ident);
+            if let Ok(Some(mod_ident_ref)) = get_module(file_path) {
                 let file_entry = crate::StackEntry::FileModule { snake_name: mod_ident_ref };
                 initial_context.push(file_entry);
             }
+            
+            // Call workspace-provided module ident helpers via a closure passed in as part of the
+            // fs_find_impl generic parameters. The get_crate closure is used for crate idents; we
+            // reuse that generic mechanism for module idents by expecting the caller to provide
+            // the appropriate function when invoking fs_find_impl. (See Workspace trait additions.)
+            // Here we cast to the appropriate signature by calling a second closure available in
+            // the outer scope (module ident provider).
             
             // Search within the parsed file WITH the context already set
             let search_results = crate::find_with_context(parsed, query, initial_context);
@@ -284,6 +295,13 @@ pub trait Workspace<'repo: 'request, 'request> {
     fn crate_name_at_ref(&self, _arena: &'repo FindRsItemArenas, _git_ref: &str, _path: &'repo std::path::Path) -> Option<&'repo syn::Ident> { None }
     fn crate_name_in_worktree(&self, _arena: &'request FindRsItemArenas, _path: &'request std::path::Path) -> Option<&'request syn::Ident> { None }
 
+    /// Optionally provide a module identifier (from file or directory name) for `path`.
+    /// Implementations that need to compute and cache the ident should allocate it
+    /// into the provided arena only when inserting into their cache; otherwise
+    /// return a reference to an existing cached ident.
+    fn module_ident_at_ref(&self, _arena: &'repo FindRsItemArenas, _git_ref: &str, _path: &'repo std::path::Path) -> Option<&'repo syn::Ident> { None }
+    fn module_ident_in_worktree(&self, _arena: &'request FindRsItemArenas, _path: &'request std::path::Path) -> Option<&'request syn::Ident> { None }
+
     /// Resolve an arbitrary git ref (branch name, HEAD, or SHA prefix) into a
     /// canonical full SHA. Implementations that can call out to `git` should
     /// perform the resolution there; in-memory/mock implementations may resolve
@@ -315,6 +333,9 @@ pub(crate) struct FsState<'a> {
     token_blooms: HashMap<&'a std::path::Path, Bloom<Vec<u8>>>,
     // Optional crate name mapping for directories (extracted from Cargo.toml where available)
     // Keyed by PathBuf (directory containing the Cargo.toml) to avoid string formatting
+    /// Optional module name cache keyed by file path or directory path
+    module_names: HashMap<std::path::PathBuf, &'a syn::Ident>,
+
     // mismatches between insertion and lookup.
     crate_names: HashMap<std::path::PathBuf, &'a syn::Ident>,
 }
@@ -322,8 +343,8 @@ pub(crate) struct FsState<'a> {
 /// In-memory workspace implementation with separated current state and historical cache.
 #[derive(Default)]
 pub(crate) struct InMemoryWorkspace<'repo, 'request> {
-    pub(crate) current_state: Option<FsState<'request>>,
-    pub(crate) cached_files: History<'repo>,
+    pub(crate) current_state: RefCell<Option<FsState<'request>>>,
+    pub(crate) cached_files: RefCell<History<'repo>>,
 }
 
 impl<'a> FsState<'a> {
@@ -390,7 +411,7 @@ impl<'a> FsState<'a> {
         let arena_vec = arena.path_vec.alloc(vec_owned);
         let file_names_sorted: &'a [std::path::PathBuf] = arena_vec.as_slice();
 
-    Self { file_names_sorted, parsed_files, token_blooms, crate_names }
+    Self { file_names_sorted, parsed_files, token_blooms, crate_names, module_names: HashMap::new() }
     }
 
     pub fn from_files_lazy(arena: &'a FindRsItemArenas, files: &[std::path::PathBuf]) -> Self {
@@ -408,7 +429,7 @@ impl<'a> FsState<'a> {
         let arena_vec = arena.path_vec.alloc(vec_owned);
         let file_names_sorted: &'a [std::path::PathBuf] = arena_vec.as_slice();
 
-    Self { file_names_sorted, parsed_files, token_blooms, crate_names }
+    Self { file_names_sorted, parsed_files, token_blooms, crate_names, module_names: HashMap::new() }
     }
 
     pub fn file_names_sorted(&self) -> &'a [std::path::PathBuf] {
@@ -449,6 +470,27 @@ impl<'a> FsState<'a> {
         self.crate_names.insert(path.to_path_buf(), ident);
     }
 
+    pub fn get_module_ident(&self, path: &std::path::Path) -> Option<&'a syn::Ident> {
+        // Direct lookup first
+        if let Some(id) = self.module_names.get(path) {
+            return Some(*id);
+        }
+        // Walk up to parent directories if necessary
+        let mut current_opt: Option<&std::path::Path> = Some(path);
+        while let Some(current) = current_opt {
+            let key = current.to_path_buf();
+            if let Some(id) = self.module_names.get(&key) {
+                return Some(*id);
+            }
+            current_opt = current.parent();
+        }
+        None
+    }
+
+    pub fn put_module_ident(&mut self, path: &std::path::Path, ident: &'a syn::Ident) {
+        self.module_names.insert(path.to_path_buf(), ident);
+    }
+
     pub fn file_has_identifier(&self, path: &std::path::Path, ident: &str) -> Option<bool> {
         if let Some(bloom) = self.token_blooms.get(path) {
             let bytes = ident.as_bytes().to_vec();
@@ -470,7 +512,8 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'re
     fn tracked_files_at_ref(&self, _arena: &'repo FindRsItemArenas, git_ref: &str) -> Result<&'repo [std::path::PathBuf], WorkspaceError> {
         // Resolve the ref to a full SHA and look it up in the history cache.
         let full = self.resolve_ref(_arena, git_ref)?;
-        if let Some(state) = self.0.cached_files.commits.get(&full) {
+        let cached = self.0.cached_files.borrow();
+        if let Some(state) = cached.commits.get(&full) {
             Ok(state.file_names_sorted)
         } else {
             Err(WorkspaceError::GitRefNotFound { git_ref: git_ref.to_string() })
@@ -479,7 +522,8 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'re
 
     fn file_contents_at_ref(&self, _arena: &'repo FindRsItemArenas, git_ref: &str, path: &std::path::Path) -> Result<&'repo syn::File, WorkspaceError> {
         let full = self.resolve_ref(_arena, git_ref)?;
-        if let Some(state) = self.0.cached_files.commits.get(&full) {
+        let cached = self.0.cached_files.borrow();
+        if let Some(state) = cached.commits.get(&full) {
             if let Some(parsed) = state.get_parsed_file(path) {
                 Ok(parsed)
             } else {
@@ -491,7 +535,7 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'re
     }
 
     fn tracked_files_in_worktree(&self, _arena: &'request FindRsItemArenas) -> Result<&'request [std::path::PathBuf], WorkspaceError> {
-        if let Some(state) = &self.0.current_state {
+        if let Some(state) = &*self.0.current_state.borrow() {
             Ok(state.file_names_sorted)
         } else {
             Err(WorkspaceError::FileNotFound { path: "worktree".into() })
@@ -499,7 +543,7 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'re
     }
 
     fn file_contents_in_worktree(&self, _arena: &'request FindRsItemArenas, path: &'request std::path::Path) -> Result<&'request syn::File, WorkspaceError> {
-        if let Some(state) = &self.0.current_state {
+        if let Some(state) = &*self.0.current_state.borrow() {
             if let Some(parsed) = state.get_parsed_file(path) {
                 Ok(parsed)
             } else {
@@ -519,7 +563,8 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'re
 
         // Otherwise attempt to match it as a prefix against our stored keys using nibble comparison.
         let mut matches: Vec<&FullSha> = Vec::new();
-        for key in self.0.cached_files.commits.keys() {
+        let cached = self.0.cached_files.borrow();
+        for key in cached.commits.keys() {
             if let Ok(true) = key.matches_prefix_nibbles(git_ref) {
                 matches.push(key);
             }
@@ -534,22 +579,38 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'re
 
     fn crate_name_at_ref(&self, _arena: &'repo FindRsItemArenas, git_ref: &str, path: &'repo std::path::Path) -> Option<&'repo syn::Ident> {
         let full = self.resolve_ref(_arena, git_ref).ok()?;
-        let state = self.0.cached_files.commits.get(&full)?;
-        if let Some(id) = state.get_crate_ident(path) {
-            eprintln!("[debug] crate_name_at_ref path={} -> {}", path.display(), id);
-            return Some(id);
+        // First check existing mappings (immutable borrow)
+        {
+            let cached = self.0.cached_files.borrow();
+            let state = cached.commits.get(&full)?;
+            if let Some(id) = state.get_crate_ident(path) {
+                eprintln!("[debug] crate_name_at_ref path={} -> {}", path.display(), id);
+                return Some(id);
+            }
+            if let Some(id) = state.crate_names.values().next().copied() {
+                eprintln!("[debug] crate_name_at_ref fallback path={} -> {}", path.display(), id);
+                return Some(id);
+            }
         }
-        // Fallback: if no mapping via parent walk, return any crate name found in this state
-        if let Some(id) = state.crate_names.values().next().copied() {
-            eprintln!("[debug] crate_name_at_ref fallback path={} -> {}", path.display(), id);
-            return Some(id);
+
+        // Otherwise compute fallback crate name (directory-based) and cache it into FsState
+        if let Some(ident) = crate_snake_case_ident(path, &|_p: &std::path::Path| { None }) {
+            let allocated = _arena.syn_ident.alloc(ident);
+            let crate_dir_key = path.parent().and_then(|p| if p.file_name() == Some(std::ffi::OsStr::new("src")) { p.parent().map(|pp| pp.to_path_buf()) } else { None }).unwrap_or(std::path::PathBuf::from(""));
+            let mut cached_mut = self.0.cached_files.borrow_mut();
+            if let Some(state_mut) = cached_mut.commits.get_mut(&full) {
+                state_mut.put_crate_ident(crate_dir_key.as_path(), allocated);
+            }
+            eprintln!("[debug] crate_name_at_ref computed+cached path={} -> {}", path.display(), allocated);
+            return Some(allocated);
         }
+
         eprintln!("[debug] crate_name_at_ref path={} -> None", path.display());
         None
     }
 
     fn crate_name_in_worktree(&self, _arena: &'request FindRsItemArenas, path: &'request std::path::Path) -> Option<&'request syn::Ident> {
-        if let Some(state) = &self.0.current_state {
+        if let Some(state) = &*self.0.current_state.borrow() {
             if let Some(id) = state.get_crate_ident(path) {
                 eprintln!("[debug] crate_name_in_worktree path={} -> {}", path.display(), id);
                 return Some(id);
@@ -558,11 +619,112 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'re
                 eprintln!("[debug] crate_name_in_worktree fallback path={} -> {}", path.display(), id);
                 return Some(id);
             }
-            eprintln!("[debug] crate_name_in_worktree path={} -> None", path.display());
-            None
         } else {
-            None
+            return None;
         }
+
+        // Compute fallback crate ident from directory name and cache it
+        if let Some(ident) = crate_snake_case_ident(path, &|_p: &std::path::Path| { None }) {
+            let allocated = _arena.syn_ident.alloc(ident);
+            let crate_dir = path.parent().map(|p| p.to_path_buf()).unwrap_or(std::path::PathBuf::from(""));
+            if let Some(state_mut) = self.0.current_state.borrow_mut().as_mut() {
+                state_mut.put_crate_ident(crate_dir.as_path(), allocated);
+            }
+            eprintln!("[debug] crate_name_in_worktree computed+cached path={} -> {}", path.display(), allocated);
+            return Some(allocated);
+        }
+
+        eprintln!("[debug] crate_name_in_worktree path={} -> None", path.display());
+        None
+    }
+
+    fn module_ident_at_ref(&self, _arena: &'repo FindRsItemArenas, git_ref: &str, path: &'repo std::path::Path) -> Option<&'repo syn::Ident> {
+        let full = self.resolve_ref(_arena, git_ref).ok()?;
+        {
+            let cached = self.0.cached_files.borrow();
+            let state = cached.commits.get(&full)?;
+            if let Some(id) = state.get_module_ident(path) {
+                eprintln!("[debug] module_ident_at_ref path={} -> {}", path.display(), id);
+                return Some(id);
+            }
+        }
+
+        // compute fallback from filename or directory
+        if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+            if fname != "lib.rs" && fname != "mod.rs" {
+                if let Some(stem) = fname.strip_suffix(".rs") {
+                    let ident_name = stem.replace("-", "_");
+                    let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
+                    let allocated = _arena.syn_ident.alloc(ident);
+                    let mut cached_mut = self.0.cached_files.borrow_mut();
+                    if let Some(state_mut) = cached_mut.commits.get_mut(&full) {
+                        state_mut.put_module_ident(path, allocated);
+                    }
+                    eprintln!("[debug] module_ident_at_ref computed+cached path={} -> {}", path.display(), allocated);
+                    return Some(allocated);
+                }
+            }
+        }
+
+        if path.is_dir() {
+            if let Some(dir_name) = path.file_name().and_then(|s| s.to_str()) {
+                let ident_name = dir_name.replace("-", "_");
+                let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
+                let allocated = _arena.syn_ident.alloc(ident);
+                let mut cached_mut = self.0.cached_files.borrow_mut();
+                if let Some(state_mut) = cached_mut.commits.get_mut(&full) {
+                    state_mut.put_module_ident(path, allocated);
+                }
+                eprintln!("[debug] module_ident_at_ref computed+cached dir path={} -> {}", path.display(), allocated);
+                return Some(allocated);
+            }
+        }
+
+        eprintln!("[debug] module_ident_at_ref path={} -> None", path.display());
+        None
+    }
+
+    fn module_ident_in_worktree(&self, _arena: &'request FindRsItemArenas, path: &'request std::path::Path) -> Option<&'request syn::Ident> {
+        if let Some(state) = &*self.0.current_state.borrow() {
+            if let Some(id) = state.get_module_ident(path) {
+                eprintln!("[debug] module_ident_in_worktree path={} -> {}", path.display(), id);
+                return Some(id);
+            }
+        } else {
+            return None;
+        }
+
+        // compute fallback and cache
+        if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+            if fname != "lib.rs" && fname != "mod.rs" {
+                if let Some(stem) = fname.strip_suffix(".rs") {
+                    let ident_name = stem.replace("-", "_");
+                    let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
+                    let allocated = _arena.syn_ident.alloc(ident);
+                    if let Some(mut state_mut) = self.0.current_state.borrow_mut().as_mut() {
+                        state_mut.put_module_ident(path, allocated);
+                    }
+                    eprintln!("[debug] module_ident_in_worktree computed+cached path={} -> {}", path.display(), allocated);
+                    return Some(allocated);
+                }
+            }
+        }
+
+        if path.is_dir() {
+            if let Some(dir_name) = path.file_name().and_then(|s| s.to_str()) {
+                let ident_name = dir_name.replace("-", "_");
+                let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
+                let allocated = _arena.syn_ident.alloc(ident);
+                if let Some(mut state_mut) = self.0.current_state.borrow_mut().as_mut() {
+                    state_mut.put_module_ident(path, allocated);
+                }
+                eprintln!("[debug] module_ident_in_worktree computed+cached dir path={} -> {}", path.display(), allocated);
+                return Some(allocated);
+            }
+        }
+
+        eprintln!("[debug] module_ident_in_worktree path={} -> None", path.display());
+        None
     }
 }
 
@@ -621,8 +783,8 @@ impl MyStruct {
         let current_state = FsState::from_files_eager(request_arena, &files);
 
         MockWorkspace(InMemoryWorkspace {
-            current_state: Some(current_state),
-            cached_files: History::default(),
+            current_state: RefCell::new(Some(current_state)),
+            cached_files: RefCell::new(History::default()),
         })
     }
 
@@ -699,8 +861,8 @@ impl MyStruct {
         history.commits.insert(dummy_full, old_state);
 
         MockWorkspace(InMemoryWorkspace {
-            current_state: Some(current_state),
-            cached_files: history,
+            current_state: RefCell::new(Some(current_state)),
+            cached_files: RefCell::new(history),
         })
     }
 
@@ -757,8 +919,8 @@ impl User {
         let current_state = FsState::from_files_eager(request_arena, &files);
 
         MockWorkspace(InMemoryWorkspace {
-            current_state: Some(current_state),
-            cached_files: History::default(),
+            current_state: RefCell::new(Some(current_state)),
+            cached_files: RefCell::new(History::default()),
         })
     }
 
@@ -860,8 +1022,8 @@ pub struct FallbackStruct {
         let current_state = FsState::from_files_eager(request_arena, &files);
 
         MockWorkspace(InMemoryWorkspace {
-            current_state: Some(current_state),
-            cached_files: History::default(),
+            current_state: RefCell::new(Some(current_state)),
+            cached_files: RefCell::new(History::default()),
         })
     }
 
@@ -890,8 +1052,8 @@ pub struct MalformedStruct {
         let current_state = FsState::from_files_eager(request_arena, &files);
 
         MockWorkspace(InMemoryWorkspace {
-            current_state: Some(current_state),
-            cached_files: History::default(),
+            current_state: RefCell::new(Some(current_state)),
+            cached_files: RefCell::new(History::default()),
         })
     }
 
@@ -923,8 +1085,8 @@ pub struct NoNameStruct {
         let current_state = FsState::from_files_eager(request_arena, &files);
 
         MockWorkspace(InMemoryWorkspace {
-            current_state: Some(current_state),
-            cached_files: History::default(),
+            current_state: RefCell::new(Some(current_state)),
+            cached_files: RefCell::new(History::default()),
         })
     }
 
@@ -957,8 +1119,8 @@ pub struct KebabStruct {
         let current_state = FsState::from_files_eager(request_arena, &files);
 
         MockWorkspace(InMemoryWorkspace {
-            current_state: Some(current_state),
-            cached_files: History::default(),
+            current_state: RefCell::new(Some(current_state)),
+            cached_files: RefCell::new(History::default()),
         })
     }
 
