@@ -241,6 +241,7 @@ fn crate_snake_case_ident<'a>(
 }
 
 /// Simple version that doesn't require workspace parameter
+#[allow(dead_code)]
 fn mod_snake_case_ident_simple(file_or_directory: &std::path::Path) -> Option<syn::Ident> {
     // Handle Rust module conventions:
     // - lib.rs represents the crate root module, not a new module
@@ -525,6 +526,7 @@ impl<'a> FsState<'a> {
         self.module_names.insert(path.to_path_buf(), ident);
     }
 
+    #[allow(dead_code)]
     pub fn file_has_identifier(&self, path: &std::path::Path, ident: &str) -> Option<bool> {
         if let Some(bloom) = self.token_blooms.get(path) {
             let bytes = ident.as_bytes().to_vec();
@@ -735,7 +737,7 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'re
                     let ident_name = stem.replace("-", "_");
                     let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
                     let allocated = _arena.syn_ident.alloc(ident);
-                    if let Some(mut state_mut) = self.0.current_state.borrow_mut().as_mut() {
+                    if let Some(state_mut) = self.0.current_state.borrow_mut().as_mut() {
                         state_mut.put_module_ident(path, allocated);
                     }
                     eprintln!("[debug] module_ident_in_worktree computed+cached path={} -> {}", path.display(), allocated);
@@ -749,7 +751,7 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'re
                 let ident_name = dir_name.replace("-", "_");
                 let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
                 let allocated = _arena.syn_ident.alloc(ident);
-                if let Some(mut state_mut) = self.0.current_state.borrow_mut().as_mut() {
+                if let Some(state_mut) = self.0.current_state.borrow_mut().as_mut() {
                     state_mut.put_module_ident(path, allocated);
                 }
                 eprintln!("[debug] module_ident_in_worktree computed+cached dir path={} -> {}", path.display(), allocated);

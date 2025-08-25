@@ -7,7 +7,6 @@ pub struct FindRsItemArenas {
     pub(crate) syn_ident: Arena<syn::Ident>,
     pub(crate) path_buf: Arena<std::path::PathBuf>,
     pub(crate) path_vec: Arena<Vec<std::path::PathBuf>>,
-    pub(crate) str_alloc: Arena<String>,
 }
 
 impl FindRsItemArenas {
@@ -17,7 +16,6 @@ impl FindRsItemArenas {
             syn_ident: Arena::new(),
             path_buf: Arena::new(),
             path_vec: Arena::new(),
-            str_alloc: Arena::new(),
         }
     }
 }
