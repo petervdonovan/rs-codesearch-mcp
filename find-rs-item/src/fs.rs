@@ -7,10 +7,8 @@ use crate::{Query, SearchResult};
 use crate::full_sha::FullSha;
 // no extra imports
 
-// Re-export caching types and helpers that live in `workspace_cached.rs` so
-// callers that reference `crate::fs::...` continue to work during the
-// migration.
-pub(crate) use crate::workspace_cached::{History, insert_state_for_commit_from_files, parse_and_insert_file_and_bloom};
+// Bring History into scope for resolve_ref_common signature.
+pub(crate) use crate::workspace_cached::History;
 
 /// Search for items matching a query in all Rust files at a specific git ref, 
 /// recursively within the given glob pattern.
@@ -58,17 +56,17 @@ pub fn fs_find_in_worktree<'repo: 'request, 'request, Fsp>(
 where
     Fsp: crate::fs_provider::FsProvider<'repo>,
 {
-    let results = repo.with_request(|ws| {
-        let get_files = || ws.tracked_files_in_worktree(req_arena);
-        let get_content = |path: &'request std::path::PathBuf| ws.file_contents_in_worktree(req_arena, path);
-        let get_crate = |path: &'request std::path::PathBuf| -> Result<Option<&'request syn::Ident>, WorkspaceError> {
-            Ok(ws.crate_name_in_worktree(req_arena, path.as_path()))
-        };
-        let get_module = |path: &'request std::path::PathBuf| -> Result<Option<&'request syn::Ident>, WorkspaceError> {
-            Ok(ws.module_ident_in_worktree(req_arena, path.as_path()))
-        };
-        fs_find_impl(req_arena, glob, query, get_files, get_content, get_crate, get_module)
-    })?;
+    // Create a per-request cache RefCell and thread it through to workspace methods
+    let request_cache: std::cell::RefCell<Option<crate::workspace_cached::FsState<'request>>> = std::cell::RefCell::new(None);
+    let get_files = || repo.tracked_files_in_worktree(req_arena, &request_cache);
+    let get_content = |path: &'request std::path::PathBuf| repo.file_contents_in_worktree(req_arena, &request_cache, path);
+    let get_crate = |path: &'request std::path::PathBuf| -> Result<Option<&'request syn::Ident>, WorkspaceError> {
+        Ok(repo.crate_name_in_worktree(req_arena, &request_cache, path.as_path()))
+    };
+    let get_module = |path: &'request std::path::PathBuf| -> Result<Option<&'request syn::Ident>, WorkspaceError> {
+        Ok(repo.module_ident_in_worktree(req_arena, &request_cache, path.as_path()))
+    };
+    let results = fs_find_impl(req_arena, glob, query, get_files, get_content, get_crate, get_module)?;
 
     Ok(results)
 }

@@ -16,7 +16,7 @@ pub(crate) struct History<'a> {
 
 /// Snapshot of filesystem state with cached file contents.
 #[derive(Default)]
-pub(crate) struct FsState<'a> {
+pub struct FsState<'a> {
     file_names_sorted: &'a [std::path::PathBuf],
     /// Parsed syn::File objects allocated in an arena and referenced here
     parsed_files: HashMap<&'a std::path::Path, &'a syn::File>,
@@ -29,143 +29,47 @@ pub(crate) struct FsState<'a> {
 }
 
 impl<'a> FsState<'a> {
-    #[cfg(test)]
-    pub(crate) fn from_files_eager(arena: &'a FindRsItemArenas, files: &[(std::path::PathBuf, &str)]) -> Self {
-        let mut vec_owned: Vec<std::path::PathBuf> = Vec::new();
-        let mut parsed_files: HashMap<&'a std::path::Path, &'a syn::File> = HashMap::new();
-        let mut token_blooms: HashMap<&'a std::path::Path, Bloom<Vec<u8>>> = HashMap::new();
-        let mut crate_names: HashMap<std::path::PathBuf, &'a syn::Ident> = HashMap::new();
-
-        for (path, content) in files {
-            // allocate a PathBuf in arena
-            let arena_path = arena.path_buf.alloc(path.clone());
-            vec_owned.push(arena_path.clone());
-
-            // If this file is a Cargo.toml, try to extract package.name
-            if arena_path.file_name().and_then(|s| s.to_str()) == Some("Cargo.toml") {
-                if let Some(name) = crate::fs::crate_name_from_path_fallback(arena_path.as_path()).or_else(|| crate::fs::parse_crate_name_from_toml(content)) {
-                    let ident_name = name;
-                    let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
-                    let allocated_ident = arena.syn_ident.alloc(ident);
-                    // key by directory containing Cargo.toml (use root path "" when none)
-                    let crate_dir: std::path::PathBuf = arena_path.parent().map(|p| p.to_path_buf()).unwrap_or(std::path::PathBuf::from(""));
-                    crate_names.insert(crate_dir, allocated_ident);
-                }
-            }
-
-            // parse the file and allocate in arena (if it's Rust)
-            if let Ok(parsed) = syn::parse_file(content) {
-                let allocated = arena.syn_file.alloc(parsed);
-                let allocated_ref: &'a syn::File = &*allocated;
-                parsed_files.insert(arena_path.as_path(), allocated_ref);
-
-                // Build a small bloom filter of identifiers from the parsed file
-                let mut bloom = Bloom::new_for_fp_rate(64, 0.01);
-                struct IdentCollector<'b> { bloom: &'b mut Bloom<Vec<u8>> }
-                impl<'b> syn::visit::Visit<'_> for IdentCollector<'b> {
-                    fn visit_ident(&mut self, ident: &syn::Ident) {
-                        let bytes = ident.to_string().into_bytes();
-                        self.bloom.set(&bytes);
-                    }
-                }
-                let mut collector = IdentCollector { bloom: &mut bloom };
-                syn::visit::visit_file(&mut collector, allocated_ref);
-                token_blooms.insert(arena_path.as_path(), bloom);
-            }
-        }
-
-        // sort the vector
-        vec_owned.sort();
-
-        // move vector into arena
-        let arena_vec = arena.path_vec.alloc(vec_owned);
-        let file_names_sorted: &'a [std::path::PathBuf] = arena_vec.as_slice();
-
-        Self { file_names_sorted, parsed_files, token_blooms, crate_names, module_names: HashMap::new() }
-    }
-
     pub fn from_files_lazy(arena: &'a FindRsItemArenas, files: &[std::path::PathBuf]) -> Self {
         let mut vec_owned: Vec<std::path::PathBuf> = Vec::new();
         let parsed_files: HashMap<&'a std::path::Path, &'a syn::File> = HashMap::new();
         let token_blooms: HashMap<&'a std::path::Path, Bloom<Vec<u8>>> = HashMap::new();
         let crate_names: HashMap<std::path::PathBuf, &'a syn::Ident> = HashMap::new();
-
         for path in files {
             let arena_path = arena.path_buf.alloc(path.clone());
             vec_owned.push(arena_path.clone());
         }
-
         vec_owned.sort();
         let arena_vec = arena.path_vec.alloc(vec_owned);
         let file_names_sorted: &'a [std::path::PathBuf] = arena_vec.as_slice();
-
         Self { file_names_sorted, parsed_files, token_blooms, crate_names, module_names: HashMap::new() }
     }
-
-    pub fn file_names_sorted(&self) -> &'a [std::path::PathBuf] {
-        self.file_names_sorted
-    }
-
-    pub fn get_parsed_file(&self, path: &std::path::Path) -> Option<&'a syn::File> {
-        self.parsed_files.get(path).copied()
-    }
-
-    pub fn put_parsed_file(&mut self, path: &'a std::path::Path, file: &'a syn::File) {
-        self.parsed_files.insert(path, file);
-    }
-
-    pub fn put_token_bloom(&mut self, path: &'a std::path::Path, bloom: Bloom<Vec<u8>>) {
-        self.token_blooms.insert(path, bloom);
-    }
-
+    pub fn file_names_sorted(&self) -> &'a [std::path::PathBuf] { self.file_names_sorted }
+    pub fn get_parsed_file(&self, path: &std::path::Path) -> Option<&'a syn::File> { self.parsed_files.get(path).copied() }
+    pub fn put_parsed_file(&mut self, path: &'a std::path::Path, file: &'a syn::File) { let _ = self.parsed_files.insert(path, file); }
+    pub fn put_token_bloom(&mut self, path: &'a std::path::Path, bloom: Bloom<Vec<u8>>) { let _ = self.token_blooms.insert(path, bloom); }
     pub fn get_crate_ident(&self, path: &std::path::Path) -> Option<&'a syn::Ident> {
-        // Walk upwards from the file path to find a crate mapping (Cargo.toml parent)
         let mut current_opt: Option<&std::path::Path> = Some(path);
         while let Some(current) = current_opt {
             let key = current.to_path_buf();
-            if let Some(id) = self.crate_names.get(&key) {
-                return Some(*id);
-            }
+            if let Some(id) = self.crate_names.get(&key) { return Some(*id); }
             current_opt = current.parent();
         }
-        // final fallback: check root mapping (keyed by empty PathBuf)
         let root = std::path::PathBuf::from("");
-        if let Some(id) = self.crate_names.get(&root) {
-            return Some(*id);
-        }
-        None
+        self.crate_names.get(&root).copied()
     }
-
-    /// Return any cached crate ident if one exists (used as a fallback by callers).
-    pub fn any_crate_ident(&self) -> Option<&'a syn::Ident> {
-        self.crate_names.values().next().copied()
-    }
-
-    pub fn put_crate_ident(&mut self, path: &std::path::Path, ident: &'a syn::Ident) {
-        self.crate_names.insert(path.to_path_buf(), ident);
-    }
-
+    pub fn any_crate_ident(&self) -> Option<&'a syn::Ident> { self.crate_names.values().next().copied() }
+    pub fn put_crate_ident(&mut self, path: &std::path::Path, ident: &'a syn::Ident) { let _ = self.crate_names.insert(path.to_path_buf(), ident); }
     pub fn get_module_ident(&self, path: &std::path::Path) -> Option<&'a syn::Ident> {
-        // Direct lookup first
-        if let Some(id) = self.module_names.get(path) {
-            return Some(*id);
-        }
-        // Walk up to parent directories if necessary
+        if let Some(id) = self.module_names.get(path) { return Some(*id); }
         let mut current_opt: Option<&std::path::Path> = Some(path);
         while let Some(current) = current_opt {
             let key = current.to_path_buf();
-            if let Some(id) = self.module_names.get(&key) {
-                return Some(*id);
-            }
+            if let Some(id) = self.module_names.get(&key) { return Some(*id); }
             current_opt = current.parent();
         }
         None
     }
-
-    pub fn put_module_ident(&mut self, path: &std::path::Path, ident: &'a syn::Ident) {
-        self.module_names.insert(path.to_path_buf(), ident);
-    }
-
+    pub fn put_module_ident(&mut self, path: &std::path::Path, ident: &'a syn::Ident) { let _ = self.module_names.insert(path.to_path_buf(), ident); }
 }
 
 // Helper functions to mutate History<'a> safely while keeping arena lifetimes.
@@ -244,14 +148,6 @@ pub struct Workspace<'repo, Fsp> {
     pub(crate) history: std::cell::RefCell<History<'repo>>,
 }
 
-/// Request-scoped view over a Workspace. Holds its own worktree cache with a
-/// lifetime tied to the request arena.
-pub struct RequestWorkspace<'repo, 'request, Fsp> {
-    pub(crate) provider: &'request Fsp,
-    pub(crate) history: &'request std::cell::RefCell<History<'repo>>,
-    pub(crate) current_state: std::cell::RefCell<Option<FsState<'request>>>,
-}
-
 impl<'repo, Fsp> Workspace<'repo, Fsp>
 where
     Fsp: FsProvider<'repo>,
@@ -261,20 +157,6 @@ where
             provider,
             history: std::cell::RefCell::new(History::default()),
         }
-    }
-
-    /// Create a request-scoped view over the same provider/history with a fresh worktree cache.
-    pub fn with_request<'req, T, F>(&'repo self, f: F) -> T
-    where
-        'repo: 'req,
-        F: FnOnce(RequestWorkspace<'repo, 'req, Fsp>) -> T,
-    {
-        let ws = RequestWorkspace {
-            provider: &self.provider,
-            history: &self.history,
-            current_state: std::cell::RefCell::new(None),
-        };
-        f(ws)
     }
 
     /// Resolve an arbitrary git ref using the provider. Cache/prefix logic can be layered here later.
@@ -323,14 +205,20 @@ where
     }
 }
 
-impl<'repo, 'request, Fsp> RequestWorkspace<'repo, 'request, Fsp>
+impl<'repo, Fsp> Workspace<'repo, Fsp>
 where
     Fsp: FsProvider<'repo>,
-    'repo: 'request,
 {
-    /// Worktree: tracked files snapshot (request-scoped).
-    pub fn tracked_files_in_worktree(&self, arena: &'request FindRsItemArenas) -> Result<&'request [PathBuf], WorkspaceError> {
-        if let Some(state) = &*self.current_state.borrow() {
+    /// Worktree: tracked files snapshot (request-scoped). The `cache` is per-request.
+    pub fn tracked_files_in_worktree<'request>(
+        &'repo self,
+        arena: &'request FindRsItemArenas,
+        cache: &std::cell::RefCell<Option<FsState<'request>>>,
+    ) -> Result<&'request [PathBuf], WorkspaceError>
+    where
+        'repo: 'request,
+    {
+        if let Some(state) = &*cache.borrow() {
             return Ok(state.file_names_sorted());
         }
         let files = self.provider
@@ -338,20 +226,28 @@ where
             .map_err(|e| WorkspaceError::IoError { source: e })?;
         let state = FsState::from_files_lazy(arena, &files);
         let ret = state.file_names_sorted();
-        let _ = self.current_state.borrow_mut().insert(state);
+        let _ = cache.borrow_mut().insert(state);
         Ok(ret)
     }
 
     /// Worktree: parsed file contents with parse+cache-on-miss.
-    pub fn file_contents_in_worktree(&self, arena: &'request FindRsItemArenas, path: &'request std::path::Path) -> Result<&'request syn::File, WorkspaceError> {
-        if self.current_state.borrow().is_none() {
+    pub fn file_contents_in_worktree<'request>(
+        &'repo self,
+        arena: &'request FindRsItemArenas,
+        cache: &std::cell::RefCell<Option<FsState<'request>>>,
+        path: &'request std::path::Path,
+    ) -> Result<&'request syn::File, WorkspaceError>
+    where
+        'repo: 'request,
+    {
+        if cache.borrow().is_none() {
             let files = self.provider
                 .get_tracked_files_provider()
                 .map_err(|e| WorkspaceError::IoError { source: e })?;
             let state = FsState::from_files_lazy(arena, &files);
-            let _ = self.current_state.borrow_mut().insert(state);
+            let _ = cache.borrow_mut().insert(state);
         }
-        let mut cs_borrow = self.current_state.borrow_mut();
+        let mut cs_borrow = cache.borrow_mut();
         let state = cs_borrow.as_mut().unwrap();
         if let Some(parsed) = state.get_parsed_file(path) {
             return Ok(parsed);
@@ -379,14 +275,22 @@ where
     }
 
     /// Worktree: return or compute-and-cache crate ident for a path.
-    pub fn crate_name_in_worktree(&self, arena: &'request FindRsItemArenas, path: &'request std::path::Path) -> Option<&'request syn::Ident> {
+    pub fn crate_name_in_worktree<'request>(
+        &'repo self,
+        arena: &'request FindRsItemArenas,
+        cache: &std::cell::RefCell<Option<FsState<'request>>>,
+        path: &'request std::path::Path,
+    ) -> Option<&'request syn::Ident>
+    where
+        'repo: 'request,
+    {
         // Ensure current_state exists
-        if self.current_state.borrow().is_none() {
+        if cache.borrow().is_none() {
             let files = self.provider.get_tracked_files_provider().ok()?;
             let state = FsState::from_files_lazy(arena, &files);
-            let _ = self.current_state.borrow_mut().insert(state);
+            let _ = cache.borrow_mut().insert(state);
         }
-        let mut cs_borrow = self.current_state.borrow_mut();
+        let mut cs_borrow = cache.borrow_mut();
         let state = cs_borrow.as_mut().unwrap();
         if let Some(id) = state.get_crate_ident(path) {
             return Some(id);
@@ -417,14 +321,22 @@ where
     }
 
     /// Worktree: return or compute-and-cache module ident for a path.
-    pub fn module_ident_in_worktree(&self, arena: &'request FindRsItemArenas, path: &'request std::path::Path) -> Option<&'request syn::Ident> {
+    pub fn module_ident_in_worktree<'request>(
+        &'repo self,
+        arena: &'request FindRsItemArenas,
+        cache: &std::cell::RefCell<Option<FsState<'request>>>,
+        path: &'request std::path::Path,
+    ) -> Option<&'request syn::Ident>
+    where
+        'repo: 'request,
+    {
         // Ensure current_state exists
-        if self.current_state.borrow().is_none() {
+        if cache.borrow().is_none() {
             let files = self.provider.get_tracked_files_provider().ok()?;
             let state = FsState::from_files_lazy(arena, &files);
-            let _ = self.current_state.borrow_mut().insert(state);
+            let _ = cache.borrow_mut().insert(state);
         }
-        let mut cs_borrow = self.current_state.borrow_mut();
+        let mut cs_borrow = cache.borrow_mut();
         let state = cs_borrow.as_mut().unwrap();
         if let Some(id) = state.get_module_ident(path) {
             return Some(id);
