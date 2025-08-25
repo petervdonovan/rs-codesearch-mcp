@@ -9,6 +9,12 @@ pub struct FindRsItemArenas {
     pub(crate) path_vec: Arena<Vec<std::path::PathBuf>>,
 }
 
+impl Default for FindRsItemArenas {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FindRsItemArenas {
     pub fn new() -> Self {
         FindRsItemArenas {

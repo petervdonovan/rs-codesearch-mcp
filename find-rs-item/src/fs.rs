@@ -256,13 +256,11 @@ pub(crate) fn parse_crate_name_from_toml(content: &str) -> Option<String> {
 pub(crate) fn crate_name_from_path_fallback(path: &std::path::Path) -> Option<String> {
     let mut current = path;
     while let Some(parent) = current.parent() {
-        if current.file_name() == Some(std::ffi::OsStr::new("src")) {
-            if let Some(crate_name) = parent.file_name().and_then(|s| s.to_str()) {
-                if !crate_name.is_empty() {
+        if current.file_name() == Some(std::ffi::OsStr::new("src"))
+            && let Some(crate_name) = parent.file_name().and_then(|s| s.to_str())
+                && !crate_name.is_empty() {
                     return Some(crate_name.replace('-', "_"));
                 }
-            }
-        }
         current = parent;
     }
     None

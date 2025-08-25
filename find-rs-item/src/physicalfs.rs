@@ -369,8 +369,8 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
         while let Some(parent) = current.parent() {
             if parent.join("Cargo.toml").to_str().is_some() {
                 // Try to read Cargo.toml at ref
-                if let Ok(content) = self.read_file_content_at_ref_provider(full.to_hex_string().as_str(), &parent.join("Cargo.toml")) {
-                    if let Some(ident_name) = crate::fs::parse_crate_name_from_toml(&content) {
+                if let Ok(content) = self.read_file_content_at_ref_provider(full.to_hex_string().as_str(), &parent.join("Cargo.toml"))
+                    && let Some(ident_name) = crate::fs::parse_crate_name_from_toml(&content) {
                         let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
                         let allocated_ident = arena.syn_ident.alloc(ident);
                         // key by directory containing Cargo.toml
@@ -378,20 +378,18 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
                         state.put_crate_ident(crate_dir_key.as_path(), allocated_ident);
                         return Some(allocated_ident);
                     }
-                }
             }
             current = parent;
         }
 
         // Fallback to directory name of the crate root (parent of src) if present
-        if let Some(src_parent) = path.parent().and_then(|p| if p.file_name() == Some(std::ffi::OsStr::new("src")) { p.parent() } else { None }) {
-            if let Some(crate_name) = crate::fs::crate_name_from_path_fallback(path) {
+        if let Some(src_parent) = path.parent().and_then(|p| if p.file_name() == Some(std::ffi::OsStr::new("src")) { p.parent() } else { None })
+            && let Some(crate_name) = crate::fs::crate_name_from_path_fallback(path) {
                 let ident = syn::Ident::new(&crate_name, proc_macro2::Span::call_site());
                 let allocated_ident = arena.syn_ident.alloc(ident);
                 state.put_crate_ident(src_parent, allocated_ident);
                 return Some(allocated_ident);
             }
-        }
 
         None
     }
@@ -419,9 +417,9 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
         let mut current = path;
         while let Some(parent) = current.parent() {
             let cargo = parent.join("Cargo.toml");
-            if cargo.exists() {
-                if let Ok(content) = self.read_file_content_provider(&cargo) {
-                    if let Ok(parsed_toml) = toml::from_str::<toml::Table>(&content)
+            if cargo.exists()
+                && let Ok(content) = self.read_file_content_provider(&cargo)
+                    && let Ok(parsed_toml) = toml::from_str::<toml::Table>(&content)
                         && let Some(package) = parsed_toml.get("package")
                         && let Some(name_val) = package.get("name")
                         && let Some(name_str) = name_val.as_str() {
@@ -431,21 +429,18 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
                             state.put_crate_ident(parent, allocated_ident);
                             return Some(allocated_ident);
                     }
-                }
-            }
             current = parent;
         }
 
         // Fallback to parent of src directory name
-        if let Some(src_parent) = path.parent().and_then(|p| if p.file_name() == Some(std::ffi::OsStr::new("src")) { p.parent() } else { None }) {
-            if let Some(crate_name) = src_parent.file_name().and_then(|s| s.to_str()) {
+        if let Some(src_parent) = path.parent().and_then(|p| if p.file_name() == Some(std::ffi::OsStr::new("src")) { p.parent() } else { None })
+            && let Some(crate_name) = src_parent.file_name().and_then(|s| s.to_str()) {
                 let ident_name = crate_name.replace("-", "_");
                 let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
                 let allocated_ident = arena.syn_ident.alloc(ident);
                 state.put_crate_ident(src_parent, allocated_ident);
                 return Some(allocated_ident);
             }
-        }
 
         None
     }
