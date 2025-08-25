@@ -271,6 +271,46 @@ fn mod_snake_case_ident_simple(file_or_directory: &std::path::Path) -> Option<sy
     None
 }
 
+// Helper: parse crate name from Cargo.toml content and convert kebab -> snake
+pub(crate) fn parse_crate_name_from_toml(content: &str) -> Option<String> {
+    toml::from_str::<toml::Table>(content).ok()
+        .and_then(|tbl| tbl.get("package")
+            .and_then(|pkg| pkg.get("name"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.replace('-', "_")))
+}
+
+// Helper: derive crate name from a filesystem path by finding the parent of `src`
+pub(crate) fn crate_name_from_path_fallback(path: &std::path::Path) -> Option<String> {
+    let mut current = path;
+    while let Some(parent) = current.parent() {
+        if current.file_name() == Some(std::ffi::OsStr::new("src")) {
+            if let Some(crate_name) = parent.file_name().and_then(|s| s.to_str()) {
+                if !crate_name.is_empty() {
+                    return Some(crate_name.replace('-', "_"));
+                }
+            }
+        }
+        current = parent;
+    }
+    None
+}
+
+// Helper: compute module name from file or directory path (returns snake-case string)
+pub(crate) fn module_name_from_path(path: &std::path::Path) -> Option<String> {
+    let file_name = path.file_name()?.to_str()?;
+    if file_name == "lib.rs" || file_name == "mod.rs" {
+        return None;
+    }
+    if let Some(stem) = file_name.strip_suffix(".rs") {
+        return Some(stem.replace('-', "_"));
+    }
+    if path.is_dir() {
+        return Some(file_name.replace('-', "_"));
+    }
+    None
+}
+
 /// Abstraction over filesystem access, supporting both historical git refs and current worktree.
 /// Uses arena allocation for efficient memory management of file contents.
 pub trait Workspace<'repo: 'request, 'request> {
@@ -362,20 +402,14 @@ impl<'a> FsState<'a> {
 
                 // If this file is a Cargo.toml, try to extract package.name
                 if arena_path.file_name().and_then(|s| s.to_str()) == Some("Cargo.toml") {
-                    if let Ok(parsed_toml) = toml::from_str::<toml::Table>(content) {
-                        if let Some(package) = parsed_toml.get("package") {
-                            if let Some(name_val) = package.get("name") {
-                                if let Some(name_str) = name_val.as_str() {
-                                    let ident_name = name_str.replace("-", "_");
-                                    let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
-                                    let allocated_ident = arena.syn_ident.alloc(ident);
-                                    // key by directory containing Cargo.toml (use root path "" when none)
-                                    let crate_dir: std::path::PathBuf = arena_path.parent().map(|p| p.to_path_buf()).unwrap_or(std::path::PathBuf::from(""));
-                                    eprintln!("[debug] from_files_eager insert crate key='{}' for file={}", crate_dir.display(), arena_path.display());
-                                    crate_names.insert(crate_dir, allocated_ident);
-                                }
-                            }
-                        }
+                    if let Some(name) = crate_name_from_path_fallback(arena_path.as_path()).or_else(|| parse_crate_name_from_toml(content)) {
+                        let ident_name = name;
+                        let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
+                        let allocated_ident = arena.syn_ident.alloc(ident);
+                        // key by directory containing Cargo.toml (use root path "" when none)
+                        let crate_dir: std::path::PathBuf = arena_path.parent().map(|p| p.to_path_buf()).unwrap_or(std::path::PathBuf::from(""));
+                        eprintln!("[debug] from_files_eager insert crate key='{}' for file={}", crate_dir.display(), arena_path.display());
+                        crate_names.insert(crate_dir, allocated_ident);
                     }
                 }
 

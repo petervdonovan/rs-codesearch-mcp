@@ -240,7 +240,7 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
             .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
         let new_state = crate::fs::FsState::from_files_lazy(arena, &tracked_files);
         let result = new_state.file_names_sorted();
-        self.cache.borrow_mut().current_state.borrow_mut().insert(new_state);
+        let _ = self.cache.borrow_mut().current_state.borrow_mut().insert(new_state);
         Ok(result)
     }
 
@@ -250,7 +250,7 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
             let tracked_files = self.get_tracked_files()
                 .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
             let new_state = crate::fs::FsState::from_files_lazy(arena, &tracked_files);
-            self.cache.borrow_mut().current_state.borrow_mut().insert(new_state);
+            let _ = self.cache.borrow_mut().current_state.borrow_mut().insert(new_state);
         }
 
         let mut cache_ref = self.cache.borrow_mut();
@@ -325,20 +325,13 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
             if parent.join("Cargo.toml").to_str().is_some() {
                 // Try to read Cargo.toml at ref
                 if let Ok(content) = self.read_file_content_at_ref(full.to_hex_string().as_str(), &parent.join("Cargo.toml")) {
-                    if let Ok(parsed_toml) = toml::from_str::<toml::Table>(&content) {
-                        if let Some(package) = parsed_toml.get("package") {
-                            if let Some(name_val) = package.get("name") {
-                                if let Some(name_str) = name_val.as_str() {
-                                    let ident_name = name_str.replace("-", "_");
-                                    let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
-                                    let allocated_ident = arena.syn_ident.alloc(ident);
-                                    // key by directory containing Cargo.toml
-                                    let crate_dir_key = parent.to_path_buf();
-                                    state.put_crate_ident(crate_dir_key.as_path(), allocated_ident);
-                                    return Some(allocated_ident);
-                                }
-                            }
-                        }
+                    if let Some(ident_name) = crate::fs::parse_crate_name_from_toml(&content) {
+                        let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
+                        let allocated_ident = arena.syn_ident.alloc(ident);
+                        // key by directory containing Cargo.toml
+                        let crate_dir_key = parent.to_path_buf();
+                        state.put_crate_ident(crate_dir_key.as_path(), allocated_ident);
+                        return Some(allocated_ident);
                     }
                 }
             }
@@ -347,9 +340,8 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
 
         // Fallback to directory name of the crate root (parent of src) if present
         if let Some(src_parent) = path.parent().and_then(|p| if p.file_name() == Some(std::ffi::OsStr::new("src")) { p.parent() } else { None }) {
-            if let Some(crate_name) = src_parent.file_name().and_then(|s| s.to_str()) {
-                let ident_name = crate_name.replace("-", "_");
-                let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
+            if let Some(crate_name) = crate::fs::crate_name_from_path_fallback(path) {
+                let ident = syn::Ident::new(&crate_name, proc_macro2::Span::call_site());
                 let allocated_ident = arena.syn_ident.alloc(ident);
                 state.put_crate_ident(src_parent, allocated_ident);
                 return Some(allocated_ident);
@@ -364,7 +356,7 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
         if self.cache.borrow().current_state.borrow().is_none() {
             if let Ok(tracked) = self.get_tracked_files() {
                 let new_state = crate::fs::FsState::from_files_lazy(arena, &tracked);
-                self.cache.borrow_mut().current_state.borrow_mut().insert(new_state);
+                let _ = self.cache.borrow_mut().current_state.borrow_mut().insert(new_state);
             } else {
                 return None;
             }
@@ -439,28 +431,12 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
             return Some(id);
         }
 
-        // Compute module ident from file name or parent directory
-        // Reuse simple logic: lib.rs/mod.rs -> None, else stem or directory name
-        if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
-            if fname != "lib.rs" && fname != "mod.rs" {
-                if let Some(stem) = fname.strip_suffix(".rs") {
-                    let ident_name = stem.replace("-", "_");
-                    let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
-                    let allocated = arena.syn_ident.alloc(ident);
-                    state.put_module_ident(path, allocated);
-                    return Some(allocated);
-                }
-            }
-        }
-
-        if path.is_dir() {
-            if let Some(dir_name) = path.file_name().and_then(|s| s.to_str()) {
-                let ident_name = dir_name.replace("-", "_");
-                let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
-                let allocated = arena.syn_ident.alloc(ident);
-                state.put_module_ident(path, allocated);
-                return Some(allocated);
-            }
+        // Compute module ident from file or directory using shared helper
+        if let Some(ident_name) = crate::fs::module_name_from_path(path) {
+            let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
+            let allocated = arena.syn_ident.alloc(ident);
+            state.put_module_ident(path, allocated);
+            return Some(allocated);
         }
 
         None
@@ -471,7 +447,7 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
         if self.cache.borrow().current_state.borrow().is_none() {
             if let Ok(tracked) = self.get_tracked_files() {
                 let new_state = crate::fs::FsState::from_files_lazy(arena, &tracked);
-                self.cache.borrow_mut().current_state.borrow_mut().insert(new_state);
+                let _ = self.cache.borrow_mut().current_state.borrow_mut().insert(new_state);
             } else {
                 return None;
             }
@@ -485,27 +461,11 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
             return Some(id);
         }
 
-        // Compute module ident from file/directory name
-        if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
-            if fname != "lib.rs" && fname != "mod.rs" {
-                if let Some(stem) = fname.strip_suffix(".rs") {
-                    let ident_name = stem.replace("-", "_");
-                    let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
-                    let allocated = arena.syn_ident.alloc(ident);
-                    state.put_module_ident(path, allocated);
-                    return Some(allocated);
-                }
-            }
-        }
-
-        if path.is_dir() {
-            if let Some(dir_name) = path.file_name().and_then(|s| s.to_str()) {
-                let ident_name = dir_name.replace("-", "_");
-                let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
-                let allocated = arena.syn_ident.alloc(ident);
-                state.put_module_ident(path, allocated);
-                return Some(allocated);
-            }
+        if let Some(ident_name) = crate::fs::module_name_from_path(path) {
+            let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
+            let allocated = arena.syn_ident.alloc(ident);
+            state.put_module_ident(path, allocated);
+            return Some(allocated);
         }
 
         None
