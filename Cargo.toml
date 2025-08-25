@@ -27,3 +27,4 @@ tokio = {version = "1.47.1", features = ["full"]}
 toml = "0.8.19"
 schemars = "1.0.4"
 stats_alloc = "0.1.10"
+bloomfilter = "1.0.2"

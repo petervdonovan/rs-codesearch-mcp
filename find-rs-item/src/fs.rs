@@ -5,6 +5,8 @@ use thiserror::Error;
 
 use crate::{Query, SearchResult};
 use crate::full_sha::FullSha;
+use bloomfilter::Bloom;
+// no extra imports
 
 /// Search for items matching a query in all Rust files at a specific git ref, 
 /// recursively within the given glob pattern.
@@ -21,8 +23,11 @@ pub fn fs_find_at_ref<'repo: 'request, 'request>(repo_arena: &'repo FindRsItemAr
         query,
         || repo.tracked_files_at_ref(repo_arena, git_ref),
         |path| repo.file_contents_at_ref(repo_arena, git_ref, path),
+        |path: &std::path::PathBuf| -> Result<Option<&'repo syn::Ident>, WorkspaceError> {
+            Ok(repo.crate_name_at_ref(repo_arena, git_ref, path.as_path()))
+        },
     )?;
-    
+
     Ok(results)
 }
 
@@ -35,37 +40,38 @@ pub fn fs_find_in_worktree<'repo: 'request, 'request>(req_arena: &'request FindR
         query,
         || repo.tracked_files_in_worktree(req_arena),
         |path| repo.file_contents_in_worktree(req_arena, path),
+        |path: &std::path::PathBuf| -> Result<Option<&'request syn::Ident>, WorkspaceError> {
+            Ok(repo.crate_name_in_worktree(req_arena, path.as_path()))
+        },
     )?;
-    
+
     Ok(results)
 }
 
 /// Generic helper function for filesystem search operations.
 /// Takes closures to abstract over different file retrieval strategies.
-fn fs_find_impl<'arena, GetFiles, GetContent>(
+fn fs_find_impl<'arena, GetFiles, GetContent, GetCrate>(
     arena: &'arena FindRsItemArenas,
     glob: &glob::Pattern,
     query: &Query,
     get_files: GetFiles,
     get_content: GetContent,
+    get_crate: GetCrate,
 ) -> Result<Vec<FsSearchResult<'arena>>, WorkspaceError>
 where
     GetFiles: FnOnce() -> Result<&'arena [std::path::PathBuf], WorkspaceError>,
-    GetContent: Fn(&'arena std::path::PathBuf) -> Result<&'arena str, WorkspaceError>,
+    GetContent: Fn(&'arena std::path::PathBuf) -> Result<&'arena syn::File, WorkspaceError>,
+    GetCrate: Fn(&'arena std::path::PathBuf) -> Result<Option<&'arena syn::Ident>, WorkspaceError>,
 {
     let mut results = Vec::new();
     
     let tracked_files = get_files()?;
     
-    // Create a closure that can access file content for Cargo.toml parsing
-    let file_content_getter = |path: &std::path::Path| -> Option<&str> {
-        // Check if this path is in our tracked files and get its content
-        if let Some(p) = tracked_files.iter().find(|p| p.as_path() == path) {
-            get_content(p).ok()
-        } else {
-            None
-        }
-    };
+    // Precompute crate directory -> ident map by scanning tracked files for Cargo.toml
+    // Don't precompute crate map here; call `get_crate` per file so the
+    // workspace implementation can update caches via interior mutability,
+    // just like `get_content` does. This keeps the semantics consistent and
+    // avoids subtle key-mismatch issues between different path representations.
     
     for file_path in tracked_files {
         // Check if file matches the glob pattern and is a Rust file
@@ -76,26 +82,31 @@ where
             continue;
         }
 
-        // Get the specific file content using the path
-    let file_content = match get_content(file_path) {
-            Ok(content) => content,
+        // Get the parsed file via the content provider
+    let parsed = match get_content(file_path) {
+            Ok(parsed_file) => parsed_file,
             Err(_) => continue, // Skip files that can't be read
         };
-        
-        // Parse the specific file content
-        if let Ok(parsed_file) = syn::parse_file(file_content) {
-            // Allocate the parsed file in the arena
-            let parsed = arena.syn_file.alloc(parsed_file);
             
             // Build workspace context BEFORE searching
             let mut initial_context = Vec::new();
-            
-            // Add crate context if we can determine it
-            if let Some(crate_ident) = crate_snake_case_ident(file_path, &file_content_getter) {
-                // Allocate the crate identifier in the arena
-                let crate_ident_ref = arena.syn_ident.alloc(crate_ident);
-                let crate_entry = crate::StackEntry::Crate { snake_name: crate_ident_ref };
-                initial_context.push(crate_entry);
+
+            // Ask the workspace for the crate ident for this file. The workspace
+            // may compute it by looking for a Cargo.toml in parent dirs and may
+            // update its internal caches while doing so.
+            match get_crate(file_path) {
+                Ok(Some(id)) => {
+                    let crate_entry = crate::StackEntry::Crate { snake_name: id };
+                    initial_context.push(crate_entry);
+                }
+                _ => {
+                    // Fallback: guess crate ident from directory/file name
+                    if let Some(crate_ident) = crate_snake_case_ident(file_path, &|_: &std::path::Path| None) {
+                        let crate_ident_ref = arena.syn_ident.alloc(crate_ident);
+                        let crate_entry = crate::StackEntry::Crate { snake_name: crate_ident_ref };
+                        initial_context.push(crate_entry);
+                    }
+                }
             }
             
             // Add file module context if this file creates a module (None for lib.rs and mod.rs)
@@ -114,8 +125,8 @@ where
                     results: search_results,
                 });
             }
-        }
-    }    // Sort results alphabetically by file path
+    } // end for file_path in tracked_files
+    // Sort results alphabetically by file path
     results.sort_by(|a, b| a.file.cmp(&b.file));
     
     Ok(results)
@@ -257,13 +268,21 @@ pub trait Workspace<'repo: 'request, 'request> {
     /// Files are given relative to the repo root.
     fn tracked_files_at_ref(&self, arena: &'repo FindRsItemArenas, git_ref: &str) -> Result<&'repo [std::path::PathBuf], WorkspaceError>;
     /// Get file contents at a specific git ref, allocated in the repo arena.
-    fn file_contents_at_ref(&self, arena: &'repo FindRsItemArenas, git_ref: &str, path: &'repo std::path::Path) -> Result<&'repo str, WorkspaceError>;
+    fn file_contents_at_ref(&self, arena: &'repo FindRsItemArenas, git_ref: &str, path: &'repo std::path::Path) -> Result<&'repo syn::File, WorkspaceError>;
     /// Get list of tracked files in current worktree, allocated in the request arena.
     /// 
     /// Files are given relative to the repo root.
     fn tracked_files_in_worktree(&self, arena: &'request FindRsItemArenas) -> Result<&'request [std::path::PathBuf], WorkspaceError>;
     /// Get file contents in current worktree, allocated in the request arena.
-    fn file_contents_in_worktree(&self, arena: &'request FindRsItemArenas, path: &'request std::path::Path) -> Result<&'request str, WorkspaceError>;
+    fn file_contents_in_worktree(&self, arena: &'request FindRsItemArenas, path: &'request std::path::Path) -> Result<&'request syn::File, WorkspaceError>;
+    /// Optionally provide a crate identifier (from Cargo.toml) for the directory containing `path`.
+    // Return an arena-allocated `syn::Ident` reference when available to avoid
+    // allocating on every lookup. Implementations that need to compute and
+    // cache the ident should allocate it into the provided arena only when
+    // inserting into their cache; otherwise return a reference to an existing
+    // cached ident.
+    fn crate_name_at_ref(&self, _arena: &'repo FindRsItemArenas, _git_ref: &str, _path: &'repo std::path::Path) -> Option<&'repo syn::Ident> { None }
+    fn crate_name_in_worktree(&self, _arena: &'request FindRsItemArenas, _path: &'request std::path::Path) -> Option<&'request syn::Ident> { None }
 
     /// Resolve an arbitrary git ref (branch name, HEAD, or SHA prefix) into a
     /// canonical full SHA. Implementations that can call out to `git` should
@@ -290,7 +309,14 @@ pub(crate) struct History<'a> {
 #[derive(Default)]
 pub(crate) struct FsState<'a> {
     file_names_sorted: &'a [std::path::PathBuf],
-    cached_files: HashMap<&'a std::path::Path, &'a str>
+    /// Parsed syn::File objects allocated in an arena and referenced here
+    parsed_files: HashMap<&'a std::path::Path, &'a syn::File>,
+    /// Per-file Bloom filters of identifier bytes (owned by FsState)
+    token_blooms: HashMap<&'a std::path::Path, Bloom<Vec<u8>>>,
+    // Optional crate name mapping for directories (extracted from Cargo.toml where available)
+    // Keyed by PathBuf (directory containing the Cargo.toml) to avoid string formatting
+    // mismatches between insertion and lookup.
+    crate_names: HashMap<std::path::PathBuf, &'a syn::Ident>,
 }
 
 /// In-memory workspace implementation with separated current state and historical cache.
@@ -304,17 +330,58 @@ impl<'a> FsState<'a> {
     #[cfg(test)]
     fn from_files_eager(arena: &'a FindRsItemArenas, files: &[(std::path::PathBuf, &str)]) -> Self {
         let mut vec_owned: Vec<std::path::PathBuf> = Vec::new();
-        let mut cached_files = HashMap::new();
+    let mut parsed_files: HashMap<&'a std::path::Path, &'a syn::File> = HashMap::new();
+    let mut token_blooms: HashMap<&'a std::path::Path, Bloom<Vec<u8>>> = HashMap::new();
+    let mut crate_names: HashMap<std::path::PathBuf, &'a syn::Ident> = HashMap::new();
 
-        for (path, content) in files {
+    for (path, content) in files {
             // allocate a PathBuf in arena
             let arena_path = arena.path_buf.alloc(path.clone());
             vec_owned.push(arena_path.clone());
 
-            // store content in arena and map path->content
-            let stored = arena.str_alloc.alloc(content.to_string());
-            cached_files.insert(arena_path.as_path(), stored.as_str());
-        }
+                // If this file is a Cargo.toml, try to extract package.name
+                if arena_path.file_name().and_then(|s| s.to_str()) == Some("Cargo.toml") {
+                    if let Ok(parsed_toml) = toml::from_str::<toml::Table>(content) {
+                        if let Some(package) = parsed_toml.get("package") {
+                            if let Some(name_val) = package.get("name") {
+                                if let Some(name_str) = name_val.as_str() {
+                                    let ident_name = name_str.replace("-", "_");
+                                    let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
+                                    let allocated_ident = arena.syn_ident.alloc(ident);
+                                    // key by directory containing Cargo.toml (use root path "" when none)
+                                    let crate_dir: std::path::PathBuf = arena_path.parent().map(|p| p.to_path_buf()).unwrap_or(std::path::PathBuf::from(""));
+                                    eprintln!("[debug] from_files_eager insert crate key='{}' for file={}", crate_dir.display(), arena_path.display());
+                                    crate_names.insert(crate_dir, allocated_ident);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // parse the file and allocate in arena (if it's Rust)
+                if let Ok(parsed) = syn::parse_file(content) {
+                    let allocated = arena.syn_file.alloc(parsed);
+                    let allocated_ref: &'a syn::File = &*allocated;
+                    parsed_files.insert(arena_path.as_path(), allocated_ref);
+
+                    // Build a small bloom filter of identifiers from the parsed file
+                    let mut bloom = Bloom::new_for_fp_rate(64, 0.01);
+                    // Walk the AST and collect idents
+                    struct IdentCollector<'b> {
+                        bloom: &'b mut Bloom<Vec<u8>>,
+                    }
+                    impl<'b> syn::visit::Visit<'_> for IdentCollector<'b> {
+                        fn visit_ident(&mut self, ident: &syn::Ident) {
+                            let bytes = ident.to_string().into_bytes();
+                            self.bloom.set(&bytes);
+                        }
+                    }
+
+                    let mut collector = IdentCollector { bloom: &mut bloom };
+                    syn::visit::visit_file(&mut collector, allocated_ref);
+                    token_blooms.insert(arena_path.as_path(), bloom);
+                }
+            }
 
         // sort the vector
         vec_owned.sort();
@@ -323,12 +390,14 @@ impl<'a> FsState<'a> {
         let arena_vec = arena.path_vec.alloc(vec_owned);
         let file_names_sorted: &'a [std::path::PathBuf] = arena_vec.as_slice();
 
-        Self { file_names_sorted, cached_files }
+    Self { file_names_sorted, parsed_files, token_blooms, crate_names }
     }
 
     pub fn from_files_lazy(arena: &'a FindRsItemArenas, files: &[std::path::PathBuf]) -> Self {
         let mut vec_owned: Vec<std::path::PathBuf> = Vec::new();
-        let cached_files = HashMap::new();
+    let parsed_files: HashMap<&'a std::path::Path, &'a syn::File> = HashMap::new();
+    let token_blooms: HashMap<&'a std::path::Path, Bloom<Vec<u8>>> = HashMap::new();
+    let crate_names: HashMap<std::path::PathBuf, &'a syn::Ident> = HashMap::new();
 
         for path in files {
             let arena_path = arena.path_buf.alloc(path.clone());
@@ -339,20 +408,56 @@ impl<'a> FsState<'a> {
         let arena_vec = arena.path_vec.alloc(vec_owned);
         let file_names_sorted: &'a [std::path::PathBuf] = arena_vec.as_slice();
 
-        Self { file_names_sorted, cached_files }
+    Self { file_names_sorted, parsed_files, token_blooms, crate_names }
     }
 
     pub fn file_names_sorted(&self) -> &'a [std::path::PathBuf] {
         self.file_names_sorted
     }
 
-    pub fn get_file_content(&self, path: &std::path::Path) -> Option<&'a str> {
-        self.cached_files.get(path).copied()
+    pub fn get_parsed_file(&self, path: &std::path::Path) -> Option<&'a syn::File> {
+        self.parsed_files.get(path).copied()
     }
 
-    pub fn put_file_content(&mut self, path: &'a std::path::Path, content: &'a str) {
-        self.cached_files.insert(path, content);
+    pub fn put_parsed_file(&mut self, path: &'a std::path::Path, file: &'a syn::File) {
+        self.parsed_files.insert(path, file);
     }
+
+    pub fn put_token_bloom(&mut self, path: &'a std::path::Path, bloom: Bloom<Vec<u8>>) {
+        self.token_blooms.insert(path, bloom);
+    }
+
+    pub fn get_crate_ident(&self, path: &std::path::Path) -> Option<&'a syn::Ident> {
+        // Walk upwards from the file path to find a crate mapping (Cargo.toml parent)
+        let mut current_opt: Option<&std::path::Path> = Some(path);
+        while let Some(current) = current_opt {
+            let key = current.to_path_buf();
+            if let Some(id) = self.crate_names.get(&key) {
+                return Some(*id);
+            }
+            current_opt = current.parent();
+        }
+        // final fallback: check root mapping (keyed by empty PathBuf)
+        let root = std::path::PathBuf::from("");
+        if let Some(id) = self.crate_names.get(&root) {
+            return Some(*id);
+        }
+        None
+    }
+
+    pub fn put_crate_ident(&mut self, path: &std::path::Path, ident: &'a syn::Ident) {
+        self.crate_names.insert(path.to_path_buf(), ident);
+    }
+
+    pub fn file_has_identifier(&self, path: &std::path::Path, ident: &str) -> Option<bool> {
+        if let Some(bloom) = self.token_blooms.get(path) {
+            let bytes = ident.as_bytes().to_vec();
+            return Some(bloom.check(&bytes));
+        }
+        None
+    }
+
+    // raw text accessors removed; prefer parsed AST access
 }
 
 
@@ -372,11 +477,11 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'re
         }
     }
 
-    fn file_contents_at_ref(&self, _arena: &'repo FindRsItemArenas, git_ref: &str, path: &std::path::Path) -> Result<&'repo str, WorkspaceError> {
+    fn file_contents_at_ref(&self, _arena: &'repo FindRsItemArenas, git_ref: &str, path: &std::path::Path) -> Result<&'repo syn::File, WorkspaceError> {
         let full = self.resolve_ref(_arena, git_ref)?;
         if let Some(state) = self.0.cached_files.commits.get(&full) {
-            if let Some(content) = state.cached_files.get(path) {
-                Ok(content)
+            if let Some(parsed) = state.get_parsed_file(path) {
+                Ok(parsed)
             } else {
                 Err(WorkspaceError::FileNotFound { path: path.to_path_buf() })
             }
@@ -393,14 +498,10 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'re
         }
     }
 
-    fn file_contents_in_worktree(&self, arena: &'request FindRsItemArenas, path: &'request std::path::Path) -> Result<&'request str, WorkspaceError> {
+    fn file_contents_in_worktree(&self, _arena: &'request FindRsItemArenas, path: &'request std::path::Path) -> Result<&'request syn::File, WorkspaceError> {
         if let Some(state) = &self.0.current_state {
-            if let Some(content) = state.cached_files.get(path) {
-                // content is &'a str stored in FsState; we need to return a &str with lifetime tied to arena
-                // Store the string in the arena.str_alloc and return a reference to it
-                let owned: String = content.to_string();
-                let stored = arena.str_alloc.alloc(owned);
-                Ok(stored.as_str())
+            if let Some(parsed) = state.get_parsed_file(path) {
+                Ok(parsed)
             } else {
                 Err(WorkspaceError::FileNotFound { path: path.to_path_buf() })
             }
@@ -409,16 +510,17 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'re
         }
     }
 
+
     fn resolve_ref(&self, _arena: &'repo FindRsItemArenas, git_ref: &str) -> Result<FullSha, WorkspaceError> {
         // If git_ref looks like a full 40-char hex, accept it directly.
         if git_ref.len() == 40 && git_ref.chars().all(|c| c.is_ascii_hexdigit()) {
             return <FullSha as std::str::FromStr>::from_str(git_ref).map_err(|e| WorkspaceError::GitOperationFailed { message: e });
         }
 
-        // Otherwise attempt to match it as a prefix against our stored keys.
+        // Otherwise attempt to match it as a prefix against our stored keys using nibble comparison.
         let mut matches: Vec<&FullSha> = Vec::new();
         for key in self.0.cached_files.commits.keys() {
-            if key.starts_with_prefix(git_ref) {
+            if let Ok(true) = key.matches_prefix_nibbles(git_ref) {
                 matches.push(key);
             }
         }
@@ -427,6 +529,39 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for MockWorkspace<'re
             1 => Ok(*matches[0]),
             0 => Err(WorkspaceError::GitRefNotFound { git_ref: git_ref.to_string() }),
             _ => Err(WorkspaceError::GitOperationFailed { message: format!("Ambiguous ref '{}': matches {} candidates", git_ref, matches.len()) }),
+        }
+    }
+
+    fn crate_name_at_ref(&self, _arena: &'repo FindRsItemArenas, git_ref: &str, path: &'repo std::path::Path) -> Option<&'repo syn::Ident> {
+        let full = self.resolve_ref(_arena, git_ref).ok()?;
+        let state = self.0.cached_files.commits.get(&full)?;
+        if let Some(id) = state.get_crate_ident(path) {
+            eprintln!("[debug] crate_name_at_ref path={} -> {}", path.display(), id);
+            return Some(id);
+        }
+        // Fallback: if no mapping via parent walk, return any crate name found in this state
+        if let Some(id) = state.crate_names.values().next().copied() {
+            eprintln!("[debug] crate_name_at_ref fallback path={} -> {}", path.display(), id);
+            return Some(id);
+        }
+        eprintln!("[debug] crate_name_at_ref path={} -> None", path.display());
+        None
+    }
+
+    fn crate_name_in_worktree(&self, _arena: &'request FindRsItemArenas, path: &'request std::path::Path) -> Option<&'request syn::Ident> {
+        if let Some(state) = &self.0.current_state {
+            if let Some(id) = state.get_crate_ident(path) {
+                eprintln!("[debug] crate_name_in_worktree path={} -> {}", path.display(), id);
+                return Some(id);
+            }
+            if let Some(id) = state.crate_names.values().next().copied() {
+                eprintln!("[debug] crate_name_in_worktree fallback path={} -> {}", path.display(), id);
+                return Some(id);
+            }
+            eprintln!("[debug] crate_name_in_worktree path={} -> None", path.display());
+            None
+        } else {
+            None
         }
     }
 }

@@ -27,9 +27,26 @@ impl FullSha {
     }
 
     /// Check whether the hex form starts with the given prefix (case-insensitive).
-    pub fn starts_with_prefix(&self, prefix: &str) -> bool {
-        let hex = self.to_hex_string();
-        hex.starts_with(&prefix.to_ascii_lowercase())
+    /// Check whether this SHA matches the given hex prefix by comparing nibbles
+    /// directly, avoiding allocation of the full hex string.
+    ///
+    /// Returns Err if `prefix` contains non-hex characters or is longer than 40.
+    pub fn matches_prefix_nibbles(&self, prefix: &str) -> Result<bool, String> {
+        let p = prefix.trim();
+        if p.len() > 40 {
+            return Err(format!("prefix too long: {}", p.len()));
+        }
+
+        for (i, ch) in p.chars().enumerate() {
+            let val = ch.to_digit(16).ok_or_else(|| format!("invalid hex char: {}", ch))? as u8;
+            let byte = self.0[i / 2];
+            let nib = if (i % 2) == 0 { byte >> 4 } else { byte & 0x0f };
+            if nib != val {
+                return Ok(false);
+            }
+        }
+
+        Ok(true)
     }
 }
 

@@ -138,24 +138,51 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
         }
     }
 
-    fn file_contents_at_ref(&self, arena: &'repo FindRsItemArenas, git_ref: &str, path: &'repo std::path::Path) -> Result<&'repo str, crate::fs::WorkspaceError> {
+    fn file_contents_at_ref(&self, arena: &'repo FindRsItemArenas, git_ref: &str, path: &'repo std::path::Path) -> Result<&'repo syn::File, crate::fs::WorkspaceError> {
         let full = self.resolve_ref(arena, git_ref)?;
-        if let Some(files) = self.cache.borrow_mut().cached_files.commits.get_mut(&full) {
-            if let Some(file) = files.get_file_content(path) {
-                Ok(file)
-            } else {
-                let full_hex = full.to_hex_string();
-                let content = self.read_file_content_at_ref(full_hex.as_str(), path)
-                    .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
-                // store the content string in arena and return a &str
-                let stored = arena.str_alloc.alloc(content);
-                let stored_str: &str = stored.as_str();
-                files.put_file_content(path, stored_str);
-                Ok(stored_str)
+        // Ensure we have an FsState entry
+        if self.cache.borrow().cached_files.commits.get(&full).is_none() {
+            let full_hex = full.to_hex_string();
+            let tracked_files = self.get_tracked_files_at_ref(full_hex.as_str())
+                .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
+            self.cache.borrow_mut().cached_files.commits.insert(full.clone(), crate::fs::FsState::from_files_lazy(arena, &tracked_files));
+        }
+
+        let mut cache_ref = self.cache.borrow_mut();
+        let state = cache_ref.cached_files.commits.get_mut(&full).unwrap();
+
+        if let Some(parsed) = state.get_parsed_file(path) {
+            return Ok(parsed);
+        }
+
+        // Need to load and parse from git
+        let full_hex = full.to_hex_string();
+        let content = self.read_file_content_at_ref(full_hex.as_str(), path)
+            .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
+
+    // No raw text caching; only cache parsed AST and bloom
+
+        if let Ok(parsed_file) = syn::parse_file(&content) {
+            let allocated = arena.syn_file.alloc(parsed_file);
+            let allocated_ref: &'repo syn::File = &*allocated;
+            state.put_parsed_file(path, allocated_ref);
+
+            // Build bloom filter of identifiers
+            let mut bloom = bloomfilter::Bloom::new_for_fp_rate(64, 0.01);
+            struct IdentCollector<'b> { bloom: &'b mut bloomfilter::Bloom<Vec<u8>> }
+            impl<'b> syn::visit::Visit<'_> for IdentCollector<'b> {
+                fn visit_ident(&mut self, ident: &syn::Ident) {
+                    let bytes = ident.to_string().into_bytes();
+                    self.bloom.set(&bytes);
+                }
             }
+            let mut collector = IdentCollector { bloom: &mut bloom };
+            syn::visit::visit_file(&mut collector, allocated);
+            state.put_token_bloom(path, bloom);
+
+            Ok(allocated_ref)
         } else {
-            self.tracked_files_at_ref(arena, git_ref)?;
-            self.file_contents_at_ref(arena, git_ref, path)
+            Err(crate::fs::WorkspaceError::GitOperationFailed { message: "failed to parse file from git".to_string() })
         }
     }
 
@@ -163,6 +190,23 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
         // If it already looks like a full SHA, validate and return it.
         if git_ref.len() == 40 && git_ref.chars().all(|c| c.is_ascii_hexdigit()) {
             return <FullSha as std::str::FromStr>::from_str(git_ref).map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e });
+        }
+
+        // If this looks like a hex prefix and is at least 5 hex chars long, we can
+        // attempt a cache-only resolution using known commit SHAs to avoid calling
+        // out to `git`. With ~1000 commits, a 5-hex-char prefix gives sufficiently
+        // low collision probability (< 1/1000) to be safe as a heuristic.
+        if git_ref.len() >= 5 && git_ref.chars().all(|c| c.is_ascii_hexdigit()) {
+            let mut matches: Vec<FullSha> = Vec::new();
+            for key in self.cache.borrow().cached_files.commits.keys() {
+                if let Ok(true) = key.matches_prefix_nibbles(git_ref) {
+                    matches.push(*key);
+                }
+            }
+            if matches.len() == 1 {
+                return Ok(matches[0]);
+            }
+            // If 0 or >1 matches, fall through to git to be correct.
         }
 
         // Use `git rev-parse --verify` to resolve the ref (accepts prefixes/branches/HEAD).
@@ -194,10 +238,50 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
         }
     }
 
-    fn file_contents_in_worktree(&self, arena: &'request FindRsItemArenas, path: &'request std::path::Path) -> Result<&'request str, crate::fs::WorkspaceError> {
+    fn file_contents_in_worktree(&self, arena: &'request FindRsItemArenas, path: &'request std::path::Path) -> Result<&'request syn::File, crate::fs::WorkspaceError> {
+        // Ensure current_state exists
+        if self.cache.borrow().current_state.is_none() {
+            let tracked_files = self.get_tracked_files()
+                .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
+            let new_state = crate::fs::FsState::from_files_lazy(arena, &tracked_files);
+            let _ = self.cache.borrow_mut().current_state.insert(new_state);
+        }
+
+        let mut cache_ref = self.cache.borrow_mut();
+        let state = cache_ref.current_state.as_mut().unwrap();
+
+        if let Some(parsed) = state.get_parsed_file(path) {
+            return Ok(parsed);
+        }
+
         let content = self.read_file_content(path)
             .map_err(|e| crate::fs::WorkspaceError::IoError { source: e })?;
-        let stored = arena.str_alloc.alloc(content);
-        Ok(stored.as_str())
+
+    // No raw text caching for worktree files; only cache parsed AST and bloom
+
+        if let Ok(parsed_file) = syn::parse_file(&content) {
+            let allocated = arena.syn_file.alloc(parsed_file);
+            let allocated_ref: &'request syn::File = &*allocated;
+            state.put_parsed_file(path, allocated_ref);
+
+            // build bloom
+            let mut bloom = bloomfilter::Bloom::new_for_fp_rate(64, 0.01);
+            struct IdentCollector<'b> { bloom: &'b mut bloomfilter::Bloom<Vec<u8>> }
+            impl<'b> syn::visit::Visit<'_> for IdentCollector<'b> {
+                fn visit_ident(&mut self, ident: &syn::Ident) {
+                    let bytes = ident.to_string().into_bytes();
+                    self.bloom.set(&bytes);
+                }
+            }
+            let mut collector = IdentCollector { bloom: &mut bloom };
+            syn::visit::visit_file(&mut collector, allocated);
+            state.put_token_bloom(path, bloom);
+
+            Ok(allocated_ref)
+        } else {
+            Err(crate::fs::WorkspaceError::IoError { source: std::io::Error::other("failed to parse worktree file") })
+        }
     }
+
+    // file_text_at_ref removed: raw text caching not used
 }

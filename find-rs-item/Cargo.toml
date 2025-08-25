@@ -12,3 +12,5 @@ quote.workspace = true
 syn.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+
+bloomfilter.workspace = true
