@@ -4,6 +4,7 @@ mod display;
 pub mod fs;
 pub mod physicalfs;
 pub mod full_sha;
+pub mod fs_provider;
 mod arenas;
 pub use arenas::FindRsItemArenas;
 

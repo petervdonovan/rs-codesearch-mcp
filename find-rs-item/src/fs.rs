@@ -240,37 +240,8 @@ fn crate_snake_case_ident<'a>(
     None
 }
 
-/// Simple version that doesn't require workspace parameter
-#[allow(dead_code)]
-fn mod_snake_case_ident_simple(file_or_directory: &std::path::Path) -> Option<syn::Ident> {
-    // Handle Rust module conventions:
-    // - lib.rs represents the crate root module, not a new module
-    // - mod.rs represents the parent directory module, not a new module  
-    // - other .rs files create modules named after the file
-    // - subdirectories of src create modules
-    
-    let file_name = file_or_directory.file_name()?.to_str()?;
-    
-    // Special cases: lib.rs and mod.rs don't create new modules
-    if file_name == "lib.rs" || file_name == "mod.rs" {
-        // lib.rs and mod.rs don't create module entries in the context
-        return None;
-    }
-    
-    // For regular .rs files, use the file stem as the module name
-    if let Some(stem) = file_name.strip_suffix(".rs") {
-    let ident_name = stem.replace("-", "_"); // Convert kebab-case to snake_case
-    return Some(syn::Ident::new(&ident_name, proc_macro2::Span::call_site()));
-    }
-    
-    // For directories, use the directory name as module name
-    if file_or_directory.is_dir() {
-        let dir_name = file_name.replace("-", "_");
-        return Some(syn::Ident::new(&dir_name, proc_macro2::Span::call_site()));
-    }
-    
-    None
-}
+// mod_snake_case_ident_simple removed as unused — keep logic centralized in
+// `module_name_from_path` instead so ident derivation and caching happen in one place.
 
 // Helper: parse crate name from Cargo.toml content and convert kebab -> snake
 pub(crate) fn parse_crate_name_from_toml(content: &str) -> Option<String> {
@@ -567,14 +538,8 @@ impl<'a> FsState<'a> {
         self.module_names.insert(path.to_path_buf(), ident);
     }
 
-    #[allow(dead_code)]
-    pub fn file_has_identifier(&self, path: &std::path::Path, ident: &str) -> Option<bool> {
-        if let Some(bloom) = self.token_blooms.get(path) {
-            let bytes = ident.as_bytes().to_vec();
-            return Some(bloom.check(&bytes));
-        }
-        None
-    }
+    // file_has_identifier removed: token bloom access is internal to FsState and
+    // not used outside; keep token_blooms for possible future optimizations.
 
     // raw text accessors removed; prefer parsed AST access
 }

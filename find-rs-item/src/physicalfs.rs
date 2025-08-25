@@ -4,16 +4,7 @@ use std::process::Command;
 use crate::fs::{InMemoryWorkspace, Workspace};
 use crate::full_sha::FullSha;
 use crate::FindRsItemArenas;
-
-// FsProvider: lightweight abstraction for filesystem/git access (reads, ls-files, resolve refs).
-// This is the first step in separating raw FS/git access from the caching `Workspace` layer.
-pub(crate) trait FsProvider<'repo> {
-    fn get_tracked_files_provider(&self) -> Result<Vec<std::path::PathBuf>, std::io::Error>;
-    fn get_tracked_files_at_ref_provider(&self, git_ref: &str) -> Result<Vec<std::path::PathBuf>, std::io::Error>;
-    fn read_file_content_provider(&self, path: &std::path::Path) -> Result<String, std::io::Error>;
-    fn read_file_content_at_ref_provider(&self, git_ref: &str, path: &std::path::Path) -> Result<String, std::io::Error>;
-    fn resolve_ref_provider(&self, git_ref: &str) -> Result<FullSha, crate::fs::WorkspaceError>;
-}
+use crate::fs_provider::FsProvider;
 
 impl<'repo, 'request> FsProvider<'repo> for PhysicalWorkspace<'repo, 'request> {
     fn get_tracked_files_provider(&self) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
@@ -49,6 +40,45 @@ impl<'repo, 'request> FsProvider<'repo> for PhysicalWorkspace<'repo, 'request> {
 
             let stdout = String::from_utf8_lossy(&output.stdout);
             Ok(stdout.to_string())
+        })
+    }
+}
+
+// Implement the provider trait for the in-memory workspace so tests and the
+// mock-backed flows can be used via the same FsProvider abstraction.
+impl<'repo, 'request> FsProvider<'repo> for InMemoryWorkspace<'repo, 'request> {
+    fn get_tracked_files_provider(&self) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
+        if let Some(state) = &*self.current_state.borrow() {
+            Ok(state.file_names_sorted().to_vec())
+        } else {
+            Err(std::io::Error::other("no current worktree state"))
+        }
+    }
+
+    fn get_tracked_files_at_ref_provider(&self, git_ref: &str) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
+        // Expect a full hex string for historical lookups
+        if let Ok(full) = <FullSha as std::str::FromStr>::from_str(git_ref) {
+            let cached = self.cached_files.borrow();
+            if let Some(state) = cached.commits.get(&full) {
+                return Ok(state.file_names_sorted().to_vec());
+            }
+            return Err(std::io::Error::other("commit not found in history"));
+        }
+        Err(std::io::Error::other("invalid commit hex"))
+    }
+
+    fn read_file_content_provider(&self, _path: &std::path::Path) -> Result<String, std::io::Error> {
+        Err(std::io::Error::other("read_file_content not available for in-memory workspace"))
+    }
+
+    fn read_file_content_at_ref_provider(&self, _git_ref: &str, _path: &std::path::Path) -> Result<String, std::io::Error> {
+        Err(std::io::Error::other("read_file_content_at_ref not available for in-memory workspace"))
+    }
+
+    fn resolve_ref_provider(&self, git_ref: &str) -> Result<FullSha, crate::fs::WorkspaceError> {
+        // Reuse the shared resolver but network/git invocation isn't available
+        crate::fs::resolve_ref_common(&self.cached_files, git_ref, |_r| {
+            Err(crate::fs::WorkspaceError::GitRefNotFound { git_ref: git_ref.to_string() })
         })
     }
 }
@@ -105,7 +135,7 @@ impl<'repo, 'request> PhysicalWorkspace<'repo, 'request> {
     }
 
     /// Get tracked files using git ls-files command
-    fn get_tracked_files(&self) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
+        fn get_tracked_files(&self) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
         let output = Command::new("git")
             .args(["ls-files", "--cached", "--others", "--exclude-standard"])
             .current_dir(&self.repo_root)
@@ -126,7 +156,7 @@ impl<'repo, 'request> PhysicalWorkspace<'repo, 'request> {
     }
 
     /// Get tracked files at a specific git ref using git ls-tree
-    fn get_tracked_files_at_ref(&self, git_ref: &str) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
+        fn get_tracked_files_at_ref(&self, git_ref: &str) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
         let output = Command::new("git")
             .args(["ls-tree", "-r", "--name-only", git_ref, "."])
             .current_dir(&self.repo_root)
@@ -147,13 +177,13 @@ impl<'repo, 'request> PhysicalWorkspace<'repo, 'request> {
     }
 
     /// Read file content from disk
-    fn read_file_content(&self, path: &std::path::Path) -> Result<String, std::io::Error> {
+        fn read_file_content(&self, path: &std::path::Path) -> Result<String, std::io::Error> {
         let full_path = self.repo_root.join(path);
         std::fs::read_to_string(full_path)
     }
 
     /// Read file content at a specific git ref using git show
-    fn read_file_content_at_ref(&self, git_ref: &str, path: &std::path::Path) -> Result<String, std::io::Error> {
+        fn read_file_content_at_ref(&self, git_ref: &str, path: &std::path::Path) -> Result<String, std::io::Error> {
         let path_str = path.to_string_lossy();
         let git_path = format!("{}:./{}", git_ref, path_str);
         
@@ -185,7 +215,7 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
     let tracked_files = self.get_tracked_files_at_ref_provider(full_hex.as_str())
             .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
         let ret = tracked_files; // we'll pass slice of PathBuf to from_files_lazy which will allocate
-    self.cache.borrow_mut().cached_files.borrow_mut().commits.insert(full, crate::fs::FsState::from_files_lazy(arena, &ret));
+    let _ = self.cache.borrow_mut().cached_files.borrow_mut().commits.insert(full, crate::fs::FsState::from_files_lazy(arena, &ret));
         self.tracked_files_at_ref(arena, git_ref)
     }
 
@@ -196,7 +226,7 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
             let full_hex = full.to_hex_string();
             let tracked_files = self.get_tracked_files_at_ref_provider(full_hex.as_str())
                 .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
-            self.cache.borrow_mut().cached_files.borrow_mut().commits.insert(full, crate::fs::FsState::from_files_lazy(arena, &tracked_files));
+            let _ = self.cache.borrow_mut().cached_files.borrow_mut().commits.insert(full, crate::fs::FsState::from_files_lazy(arena, &tracked_files));
         }
 
     let cache_ref = self.cache.borrow_mut();
@@ -315,8 +345,8 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
         // Ensure an FsState exists for this commit
     if !self.cache.borrow().cached_files.borrow().commits.contains_key(&full) {
             // Populate the file list lazily
-            if let Ok(tracked) = self.get_tracked_files_at_ref(full.to_hex_string().as_str()) {
-                self.cache.borrow_mut().cached_files.borrow_mut().commits.insert(full, crate::fs::FsState::from_files_lazy(arena, &tracked));
+            if let Ok(tracked) = self.get_tracked_files_at_ref_provider(full.to_hex_string().as_str()) {
+                let _ = self.cache.borrow_mut().cached_files.borrow_mut().commits.insert(full, crate::fs::FsState::from_files_lazy(arena, &tracked));
             } else {
                 return None;
             }
@@ -333,13 +363,13 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
 
         // Otherwise compute crate name by walking up to src/Cargo.toml and parse if present
         // Attempt to read Cargo.toml from git at this ref
-    let _maybe_crate_dir = path.parent().map(|p| p.to_path_buf()).or_else(|| Some(std::path::PathBuf::from("")));
+    // compute parent dirs directly below when searching for Cargo.toml
         // Try to find Cargo.toml in parent dirs of the file
         let mut current = path;
         while let Some(parent) = current.parent() {
             if parent.join("Cargo.toml").to_str().is_some() {
                 // Try to read Cargo.toml at ref
-                if let Ok(content) = self.read_file_content_at_ref(full.to_hex_string().as_str(), &parent.join("Cargo.toml")) {
+                if let Ok(content) = self.read_file_content_at_ref_provider(full.to_hex_string().as_str(), &parent.join("Cargo.toml")) {
                     if let Some(ident_name) = crate::fs::parse_crate_name_from_toml(&content) {
                         let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
                         let allocated_ident = arena.syn_ident.alloc(ident);
@@ -369,7 +399,7 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
     fn crate_name_in_worktree(&self, arena: &'request FindRsItemArenas, path: &'request std::path::Path) -> Option<&'request syn::Ident> {
         // Ensure current_state exists
         if self.cache.borrow().current_state.borrow().is_none() {
-            if let Ok(tracked) = self.get_tracked_files() {
+            if let Ok(tracked) = self.get_tracked_files_provider() {
                 let new_state = crate::fs::FsState::from_files_lazy(arena, &tracked);
                 let _ = self.cache.borrow_mut().current_state.borrow_mut().insert(new_state);
             } else {
@@ -390,19 +420,16 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
         while let Some(parent) = current.parent() {
             let cargo = parent.join("Cargo.toml");
             if cargo.exists() {
-                if let Ok(content) = std::fs::read_to_string(&cargo) {
-                    if let Ok(parsed_toml) = toml::from_str::<toml::Table>(&content) {
-                        if let Some(package) = parsed_toml.get("package") {
-                            if let Some(name_val) = package.get("name") {
-                                if let Some(name_str) = name_val.as_str() {
-                                    let ident_name = name_str.replace("-", "_");
-                                    let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
-                                    let allocated_ident = arena.syn_ident.alloc(ident);
-                                    state.put_crate_ident(parent, allocated_ident);
-                                    return Some(allocated_ident);
-                                }
-                            }
-                        }
+                if let Ok(content) = self.read_file_content_provider(&cargo) {
+                    if let Ok(parsed_toml) = toml::from_str::<toml::Table>(&content)
+                        && let Some(package) = parsed_toml.get("package")
+                        && let Some(name_val) = package.get("name")
+                        && let Some(name_str) = name_val.as_str() {
+                            let ident_name = name_str.replace("-", "_");
+                            let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
+                            let allocated_ident = arena.syn_ident.alloc(ident);
+                            state.put_crate_ident(parent, allocated_ident);
+                            return Some(allocated_ident);
                     }
                 }
             }
@@ -431,8 +458,8 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
         };
 
     if !self.cache.borrow().cached_files.borrow().commits.contains_key(&full) {
-            if let Ok(tracked) = self.get_tracked_files_at_ref(full.to_hex_string().as_str()) {
-                self.cache.borrow_mut().cached_files.borrow_mut().commits.insert(full, crate::fs::FsState::from_files_lazy(arena, &tracked));
+            if let Ok(tracked) = self.get_tracked_files_at_ref_provider(full.to_hex_string().as_str()) {
+                let _ = self.cache.borrow_mut().cached_files.borrow_mut().commits.insert(full, crate::fs::FsState::from_files_lazy(arena, &tracked));
             } else {
                 return None;
             }
@@ -460,7 +487,7 @@ impl<'repo: 'request, 'request> Workspace<'repo, 'request> for PhysicalWorkspace
     fn module_ident_in_worktree(&self, arena: &'request FindRsItemArenas, path: &'request std::path::Path) -> Option<&'request syn::Ident> {
         // Ensure current_state exists
         if self.cache.borrow().current_state.borrow().is_none() {
-            if let Ok(tracked) = self.get_tracked_files() {
+            if let Ok(tracked) = self.get_tracked_files_provider() {
                 let new_state = crate::fs::FsState::from_files_lazy(arena, &tracked);
                 let _ = self.cache.borrow_mut().current_state.borrow_mut().insert(new_state);
             } else {
