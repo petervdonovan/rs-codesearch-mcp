@@ -47,6 +47,7 @@ impl<'a> FsState<'a> {
     pub fn get_parsed_file(&self, path: &std::path::Path) -> Option<&'a syn::File> { self.parsed_files.get(path).copied() }
     pub fn put_parsed_file(&mut self, path: &'a std::path::Path, file: &'a syn::File) { let _ = self.parsed_files.insert(path, file); }
     pub fn put_token_bloom(&mut self, path: &'a std::path::Path, bloom: Bloom<Vec<u8>>) { let _ = self.token_blooms.insert(path, bloom); }
+    pub(crate) fn get_token_bloom(&self, path: &std::path::Path) -> Option<&Bloom<Vec<u8>>> { self.token_blooms.get(path) }
     pub fn get_crate_ident(&self, path: &std::path::Path) -> Option<&'a syn::Ident> {
         let mut current_opt: Option<&std::path::Path> = Some(path);
         while let Some(current) = current_opt {
@@ -203,6 +204,26 @@ where
         let parsed_ref = parse_and_insert_file_and_bloom(&self.history, arena, &full, path, &content)?;
         Ok(parsed_ref)
     }
+
+    /// Check per-file Bloom for identifier absence at a git ref. Returns:
+    /// - Some(true) if Bloom says the ident is definitely absent
+    /// - Some(false) if Bloom indicates the ident may be present
+    /// - None if Bloom not available (unknown)
+    pub(crate) fn bloom_definitely_absent_at_ref(&self, arena: &'repo FindRsItemArenas, git_ref: &str, path: &std::path::Path, ident: &str) -> Option<bool> {
+        let full = self.resolve_ref(git_ref).ok()?;
+        // Ensure state exists (tracked files list); parsing happens in caller before this is used
+        if !self.history.borrow().commits.contains_key(&full) {
+            let files = self.provider.get_tracked_files_at_ref_provider(&full.to_hex_string()).ok()?;
+            insert_state_for_commit_from_files(&self.history, arena, full, &files);
+        }
+        let hist_borrow = self.history.borrow();
+        let state = hist_borrow.commits.get(&full)?;
+        if let Some(bloom) = state.get_token_bloom(path) {
+            let bytes = ident.as_bytes().to_vec();
+            return Some(!bloom.check(&bytes));
+        }
+        None
+    }
 }
 
 impl<'repo, Fsp> Workspace<'repo, Fsp>
@@ -272,6 +293,33 @@ where
             return Ok(allocated_ref);
         }
         Err(WorkspaceError::GitOperationFailed { message: "failed to parse worktree file".to_string() })
+    }
+
+    /// Worktree: Check per-file Bloom for identifier absence. Returns Some(true)
+    /// if ident is definitely absent, Some(false) if may be present, None if Bloom missing.
+    pub(crate) fn bloom_definitely_absent_in_worktree<'request>(
+        &'repo self,
+        arena: &'request FindRsItemArenas,
+        cache: &std::cell::RefCell<Option<FsState<'request>>>,
+        path: &std::path::Path,
+        ident: &str,
+    ) -> Option<bool>
+    where
+        'repo: 'request,
+    {
+        // Ensure current_state exists similar to other helpers
+        if cache.borrow().is_none() {
+            let files = self.provider.get_tracked_files_provider().ok()?;
+            let state = FsState::from_files_lazy(arena, &files);
+            let _ = cache.borrow_mut().insert(state);
+        }
+        let state_ref = cache.borrow();
+        let state = state_ref.as_ref()?;
+        if let Some(bloom) = state.get_token_bloom(path) {
+            let bytes = ident.as_bytes().to_vec();
+            return Some(!bloom.check(&bytes));
+        }
+        None
     }
 
     /// Worktree: return or compute-and-cache crate ident for a path.

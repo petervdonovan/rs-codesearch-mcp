@@ -36,6 +36,9 @@ where
         |path: &std::path::PathBuf| -> Result<Option<&'repo syn::Ident>, WorkspaceError> {
             Ok(repo.module_ident_at_ref(repo_arena, git_ref, path.as_path()))
         },
+        |path: &std::path::PathBuf, ident: &str| -> Option<bool> {
+            repo.bloom_definitely_absent_at_ref(repo_arena, git_ref, path.as_path(), ident)
+        },
     )?;
 
     Ok(results)
@@ -62,14 +65,17 @@ where
     let get_module = |path: &'request std::path::PathBuf| -> Result<Option<&'request syn::Ident>, WorkspaceError> {
         Ok(repo.module_ident_in_worktree(req_arena, &request_cache, path.as_path()))
     };
-    let results = fs_find_impl(req_arena, glob, query, get_files, get_content, get_crate, get_module)?;
+    let bloom = |path: &std::path::PathBuf, ident: &str| -> Option<bool> {
+        repo.bloom_definitely_absent_in_worktree(req_arena, &request_cache, path.as_path(), ident)
+    };
+    let results = fs_find_impl(req_arena, glob, query, get_files, get_content, get_crate, get_module, bloom)?;
 
     Ok(results)
 }
 
 /// Generic helper function for filesystem search operations.
 /// Takes closures to abstract over different file retrieval strategies.
-fn fs_find_impl<'arena, GetFiles, GetContent, GetCrate, GetModule>(
+fn fs_find_impl<'arena, GetFiles, GetContent, GetCrate, GetModule, BloomCheck>(
     _arena: &'arena FindRsItemArenas,
     glob: &glob::Pattern,
     query: &Query,
@@ -77,12 +83,14 @@ fn fs_find_impl<'arena, GetFiles, GetContent, GetCrate, GetModule>(
     get_content: GetContent,
     get_crate: GetCrate,
     get_module: GetModule,
+    bloom_definitely_absent: BloomCheck,
 ) -> Result<Vec<FsSearchResult<'arena>>, WorkspaceError>
 where
     GetFiles: FnOnce() -> Result<&'arena [std::path::PathBuf], WorkspaceError>,
     GetContent: Fn(&'arena std::path::PathBuf) -> Result<&'arena syn::File, WorkspaceError>,
     GetCrate: Fn(&'arena std::path::PathBuf) -> Result<Option<&'arena syn::Ident>, WorkspaceError>,
     GetModule: Fn(&'arena std::path::PathBuf) -> Result<Option<&'arena syn::Ident>, WorkspaceError>,
+    BloomCheck: Fn(&std::path::PathBuf, &str) -> Option<bool>,
 {
     let mut results = Vec::new();
     
@@ -91,6 +99,14 @@ where
     // Do not precompute crate map here; call `get_crate` per file so the
     // workspace can update caches via interior mutability while computing idents.
     
+    // Extract last identifier once per query
+    let last_ident_opt = query
+        .path_suffix
+        .path
+        .segments
+        .last()
+        .map(|s| s.ident.to_string());
+
     for file_path in tracked_files {
         // Check if file matches the glob pattern and is a Rust file
         if !glob.matches_path(file_path.as_path()) {
@@ -105,6 +121,18 @@ where
             Ok(parsed_file) => parsed_file,
             Err(_) => continue, // Skip files that can't be read
         };
+
+            // Bloom prefilter: if we have a last ident and the Bloom says it's definitely absent,
+            // skip running the visitor for this file. Unknown/maybe => proceed.
+            if let Some(last_ident) = &last_ident_opt {
+                if let Some(true) = bloom_definitely_absent(file_path, last_ident.as_str()) {
+                    #[cfg(test)]
+                    {
+                        BLOOM_SKIPPED_COUNT.with(|c| c.replace(c.get() + 1));
+                    }
+                    continue;
+                }
+            }
             
             // Build workspace context BEFORE searching
             let mut initial_context = Vec::new();
@@ -137,6 +165,8 @@ where
             // the outer scope (module ident provider).
             
             // Search within the parsed file WITH the context already set
+            #[cfg(test)]
+            VISITOR_RUN_COUNT.with(|c| c.replace(c.get() + 1));
             let search_results = crate::find_with_context(parsed, query, initial_context);
             
             if !search_results.is_empty() {
@@ -150,6 +180,12 @@ where
     results.sort_by(|a, b| a.file.cmp(&b.file));
     
     Ok(results)
+}
+
+#[cfg(test)]
+thread_local! {
+    static VISITOR_RUN_COUNT: std::cell::Cell<usize> = std::cell::Cell::new(0);
+    static BLOOM_SKIPPED_COUNT: std::cell::Cell<usize> = std::cell::Cell::new(0);
 }
 
 /// Comprehensive error enum for workspace operations
@@ -488,6 +524,123 @@ impl User {
     let mut mock = crate::fs_providers::MockFs::new();
     for (p, s) in files { mock.files.insert(p, s.to_string()); }
     crate::workspace_cached::Workspace::new(mock)
+    }
+
+    #[test]
+    fn test_bloom_prefilter_skips_non_matching_files_worktree() {
+        // Reset counters
+        super::VISITOR_RUN_COUNT.with(|c| c.set(0));
+        super::BLOOM_SKIPPED_COUNT.with(|c| c.set(0));
+
+        // Workspace with two Rust files; only one contains the ident "User"
+        let files = vec![
+            (
+                std::path::PathBuf::from("Cargo.toml"),
+                r#"[package]
+name = "find-rs-item"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+"#,
+            ),
+            (
+                std::path::PathBuf::from("src/a.rs"),
+                r#"
+pub struct User {
+    pub id: u64,
+}
+"#,
+            ),
+            (
+                std::path::PathBuf::from("src/b.rs"),
+                r#"
+pub fn helper() -> i32 { 1 }
+"#,
+            ),
+        ];
+
+        let repo_arena = FindRsItemArenas::new();
+        let request_arena = FindRsItemArenas::new();
+        let mut mock = crate::fs_providers::MockFs::new();
+        for (p, s) in files { mock.files.insert(p, s.to_string()); }
+        let workspace: MockWorkspace = crate::workspace_cached::Workspace::new(mock);
+
+        let query = crate::Query { path_suffix: syn::parse_str("User").unwrap() };
+        let search_pattern = glob::Pattern::new("src/**").unwrap();
+    let results = fs_find_in_worktree(&request_arena, &workspace, &search_pattern, &query).unwrap();
+
+    // One matching file, one skipped by Bloom
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].file, std::path::PathBuf::from("src/a.rs"));
+    assert_eq!(results[0].results.len(), 1);
+    let rendered = results[0].results[0].to_string();
+    assert!(rendered.contains("struct User"));
+
+        let visited = super::VISITOR_RUN_COUNT.with(|c| c.get());
+        let skipped = super::BLOOM_SKIPPED_COUNT.with(|c| c.get());
+        assert_eq!(visited, 1, "expected visitor to run only for matching file");
+        assert_eq!(skipped, 1, "expected bloom to skip the non-matching file");
+    }
+
+    #[test]
+    fn test_bloom_prefilter_skips_non_matching_files_at_ref() {
+        // Reset counters
+        super::VISITOR_RUN_COUNT.with(|c| c.set(0));
+        super::BLOOM_SKIPPED_COUNT.with(|c| c.set(0));
+
+    let _repo_arena = FindRsItemArenas::new();
+    let _request_arena = FindRsItemArenas::new();
+
+        // Prepare historical commit with two files
+        let full = <FullSha as std::str::FromStr>::from_str("0123456789abcdef0123456789abcdef01234567")
+            .map_err(|e| WorkspaceError::GitOperationFailed { message: e }).unwrap();
+
+        let mut mock = crate::fs_providers::MockFs::new();
+        // Worktree can be empty for this test; we search at ref
+        let mut hist_list: Vec<std::path::PathBuf> = vec![
+            std::path::PathBuf::from("Cargo.toml"),
+            std::path::PathBuf::from("src/a.rs"),
+            std::path::PathBuf::from("src/b.rs"),
+        ];
+        hist_list.sort();
+        let mut hist_map: std::collections::HashMap<std::path::PathBuf, String> = std::collections::HashMap::new();
+        hist_map.insert(
+            std::path::PathBuf::from("Cargo.toml"),
+            r#"[package]
+name = "find-rs-item"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+"#.to_string(),
+        );
+        hist_map.insert(
+            std::path::PathBuf::from("src/a.rs"),
+            "pub struct Foo;".to_string(),
+        );
+        hist_map.insert(
+            std::path::PathBuf::from("src/b.rs"),
+            "pub fn helper() {}".to_string(),
+        );
+        mock.commits.insert(full, hist_list);
+        mock.commit_contents.insert(full, hist_map);
+        let workspace: MockWorkspace = crate::workspace_cached::Workspace::new(mock);
+
+        let query = crate::Query { path_suffix: syn::parse_str("Foo").unwrap() };
+        let search_pattern = glob::Pattern::new("src/**").unwrap();
+    let results = fs_find_at_ref(&_repo_arena, &workspace, "0123456", &search_pattern, &query).unwrap();
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].file, std::path::PathBuf::from("src/a.rs"));
+        assert_eq!(results[0].results.len(), 1);
+        let rendered = results[0].results[0].to_string();
+        assert!(rendered.contains("struct Foo"));
+
+        let visited = super::VISITOR_RUN_COUNT.with(|c| c.get());
+        let skipped = super::BLOOM_SKIPPED_COUNT.with(|c| c.get());
+        assert_eq!(visited, 1);
+        assert_eq!(skipped, 1);
     }
 
     #[test]
