@@ -6,15 +6,6 @@ use std::str::FromStr;
 pub struct FullSha([u8; 20]);
 
 impl FullSha {
-    /// Create from raw 20 bytes without validation.
-    pub fn from_bytes_unchecked(bytes: [u8; 20]) -> Self {
-        FullSha(bytes)
-    }
-
-    /// Return the raw bytes.
-    pub fn as_bytes(&self) -> &[u8; 20] {
-        &self.0
-    }
 
     /// Return a lower-case hex string representation.
     pub fn to_hex_string(&self) -> String {
@@ -56,12 +47,6 @@ impl fmt::Display for FullSha {
     }
 }
 
-impl fmt::Debug for FullSha {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("FullSha").field(&self.to_hex_string()).finish()
-    }
-}
-
 impl FromStr for FullSha {
     type Err = String;
 
@@ -78,8 +63,4 @@ impl FromStr for FullSha {
         }
         Ok(FullSha(bytes))
     }
-}
-
-impl From<[u8;20]> for FullSha {
-    fn from(b: [u8;20]) -> Self { FullSha(b) }
 }

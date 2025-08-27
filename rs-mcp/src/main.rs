@@ -25,6 +25,7 @@ use tokio::sync::oneshot;
 // glob::Pattern not needed in actor-forwarding server
 use std::path::PathBuf;
 
+const REPO_ROOT_ENV_VAR: &str = "RS_MCP_REPO_ROOT";
 const DEFAULT_PATTERN_STR: &str = "**/*.rs";
 const ACTOR_MESSAGE_BUFFER_SIZE: usize = 16;
 
@@ -153,7 +154,7 @@ impl FindServer {
             .send(req)
             .await
             .map_err(|e| format!("actor send error: {}", e))?;
-        let result = tokio::task::block_in_place(|| resp_rx.blocking_recv())
+        let result = resp_rx.await
             .map_err(|_| "actor response cancelled".to_string())?;
         result.map(Json)
     }
@@ -165,7 +166,11 @@ impl FindServer {
 }
 
 fn get_repo_root() -> PathBuf {
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    if let Ok(repo_root) = std::env::var(REPO_ROOT_ENV_VAR) {
+        PathBuf::from(repo_root)
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    }
 }
 
 fn handle_find_in_worktree<'repo, 'req>(
