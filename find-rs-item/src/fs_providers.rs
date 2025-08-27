@@ -162,9 +162,8 @@ impl<'repo> FsProvider<'repo> for MockFs {
 
     fn read_file_content_at_ref_provider(&self, git_ref: &str, path: &std::path::Path) -> Result<String, std::io::Error> {
         if let Ok(full) = <FullSha as std::str::FromStr>::from_str(git_ref) {
-            if let Some(map) = self.commit_contents.get(&full) {
-                if let Some(s) = map.get(path) { return Ok(s.clone()); }
-            }
+            if let Some(map) = self.commit_contents.get(&full)
+                && let Some(s) = map.get(path) { return Ok(s.clone()); }
             return Err(std::io::Error::other("file not found at ref in mock"));
         }
         Err(std::io::Error::other("invalid commit hex"))

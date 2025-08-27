@@ -262,23 +262,11 @@ pub(crate) fn module_name_from_path(path: &std::path::Path) -> Option<String> {
     None
 }
 
-/// Abstraction over filesystem access, supporting both historical git refs and current worktree.
-/// Uses arena allocation for efficient memory management of file contents.
-// Legacy Workspace trait removed; use `workspace_cached::Workspace<Fsp>`.
-
 /// Represents either a specific git ref or the current worktree state.
 pub enum MaybeGitRef<'a> {
     GitRef(&'a str),
     CurrentWorktree,
 }
-
-// FullSha is provided by `crate::full_sha` and represents a fixed-size 20-byte SHA.
-
-// Cache of historical filesystem states, keyed by canonical full git SHAs.
-// History and FsState and small mutation helpers were moved to
-// `workspace_cached.rs` to let the `CachedWorkspace` wrapper own the cache
-// implementation. Re-exports are provided above so existing callsites in the
-// codebase continue to compile during the refactor.
 
 /// Shared helper that implements the cache-first resolution logic for git refs.
 ///
