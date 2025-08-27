@@ -1,13 +1,9 @@
-// use std::cell::RefCell; // no longer needed after migrating to Workspace wrapper
-
 use crate::FindRsItemArenas;
 use thiserror::Error;
 
 use crate::{Query, SearchResult};
 use crate::full_sha::FullSha;
-// no extra imports
 
-// Bring History into scope for resolve_ref_common signature.
 pub(crate) use crate::workspace_cached::History;
 
 /// Search for items matching a query in all Rust files at a specific git ref, 
@@ -92,11 +88,8 @@ where
     
     let tracked_files = get_files()?;
     
-    // Precompute crate directory -> ident map by scanning tracked files for Cargo.toml
-    // Don't precompute crate map here; call `get_crate` per file so the
-    // workspace implementation can update caches via interior mutability,
-    // just like `get_content` does. This keeps the semantics consistent and
-    // avoids subtle key-mismatch issues between different path representations.
+    // Do not precompute crate map here; call `get_crate` per file so the
+    // workspace can update caches via interior mutability while computing idents.
     
     for file_path in tracked_files {
         // Check if file matches the glob pattern and is a Rust file

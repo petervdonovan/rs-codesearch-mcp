@@ -24,7 +24,7 @@ pub fn find_with_context<'ast>(f: &'ast syn::File, query: &Query, initial_contex
         results: Vec::new(),
         scopes: vec![Scope {
             use_statements: Vec::new(),
-        }], // Start with one scope for the file level
+    }],
     };
 
     visitor.visit_file(f);
@@ -98,8 +98,7 @@ impl<'a, 'ast> Visit<'ast> for SearchVisitor<'a, 'ast> {
             self.results.push(result);
         }
 
-        // Continue with default visiting behavior
-        syn::visit::visit_item(self, item);
+    syn::visit::visit_item(self, item);
     }
 
     fn visit_item_mod(&mut self, item_mod: &'ast syn::ItemMod) {
@@ -107,15 +106,14 @@ impl<'a, 'ast> Visit<'ast> for SearchVisitor<'a, 'ast> {
         let stack_entry = StackEntry::Module(item_mod);
         self.stack.push(stack_entry);
 
-        // Push a new scope for this module
+        
         self.scopes.push(Scope {
             use_statements: Vec::new(),
         });
 
-        // Continue with default visiting behavior
-        syn::visit::visit_item_mod(self, item_mod);
+    syn::visit::visit_item_mod(self, item_mod);
 
-        // Pop the module from the stack and its scope
+        
         self.stack.pop();
         self.scopes.pop();
     }
@@ -130,8 +128,7 @@ impl<'a, 'ast> Visit<'ast> for SearchVisitor<'a, 'ast> {
         let stack_entry = StackEntry::ImplBlock(item_impl);
         self.stack.push(stack_entry);
 
-        // Continue with default visiting behavior - this will automatically visit items inside
-        syn::visit::visit_item_impl(self, item_impl);
+    syn::visit::visit_item_impl(self, item_impl);
 
         // Pop the impl block from the stack
         self.stack.pop();
@@ -147,8 +144,7 @@ impl<'a, 'ast> Visit<'ast> for SearchVisitor<'a, 'ast> {
             self.results.push(result);
         }
 
-        // Continue with default visiting behavior
-        syn::visit::visit_impl_item(self, impl_item);
+    syn::visit::visit_impl_item(self, impl_item);
     }
 }
 

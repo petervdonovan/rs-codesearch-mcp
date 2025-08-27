@@ -1,11 +1,5 @@
 //! MCP server exposing find tools for Rust projects.
-//!
-//! This server implements two tools over the MCP protocol:
-//! - `find_in_worktree`: search the current worktree for Rust items matching a query.
-//! - `find_at_ref`: search the repository at a specific git ref (commit) for matches.
-//!
-//! Inputs are JSON objects shaped by `FindRequest` and `FindAtRefRequest`; outputs are
-//! JSON arrays of `FileResult` items containing the file path and textual matches.
+//! Implements `find_in_worktree` and `find_at_ref` tools over MCP.
 
 use rmcp::{
     Json, ServiceExt,

@@ -6,7 +6,7 @@ use crate::fs_provider::FsProvider;
 use crate::full_sha::FullSha;
 use crate::fs::WorkspaceError;
 use bloomfilter::Bloom;
-// no Rc needed; Workspace isn't cloned
+
 
 /// Cache of historical filesystem states, keyed by canonical full git SHAs.
 #[derive(Default)]

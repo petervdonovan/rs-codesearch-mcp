@@ -2,9 +2,7 @@ use crate::{FoundItem, SearchResult, StackEntry, get_impl_item_ident, get_item_i
 use std::fmt;
 use syn::spanned::Spanned;
 
-/// Format a syn impl block with its trait/type information and span.
-/// Returns strings like "impl @ [2:8, 4:9)" for inherent impls or
-/// "impl Display for MyStruct @ [2:8, 4:9)" for trait impls.
+/// Formatting helpers for displaying search results with spans.
 fn format_impl_block_with_span(item_impl: &syn::ItemImpl) -> String {
     let span = item_impl.span();
     let span_str = format_span(span);
