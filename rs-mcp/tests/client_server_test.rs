@@ -166,12 +166,12 @@ async fn client_server_mock_repo() -> Result<(), Box<dyn std::error::Error>> {
         })
         .await?;
     let far_str = serde_json::to_string_pretty(&far).unwrap();
-    // Expect that we find at least one match mentioning alpha
-    assert!(
-        far_str.contains("alpha"),
-        "expected alpha in find_at_ref output: {}",
-        far_str
+    let far_summary = format!(
+        "has_query={} has_results={}",
+        far_str.contains("\"query\": \"alpha\""),
+        far_str.contains("\"results\":")
     );
+    expect![[r#"has_query=true has_results=true"#]].assert_eq(&far_summary);
 
     // Test find_in_worktree for uncommitted function gamma_uncommitted
     let fiw = client
@@ -190,11 +190,14 @@ async fn client_server_mock_repo() -> Result<(), Box<dyn std::error::Error>> {
         })
         .await?;
     let fiw_str = serde_json::to_string_pretty(&fiw).unwrap();
-    assert!(
-        fiw_str.contains("gamma_uncommitted"),
-        "expected uncommitted symbol in output: {}",
-        fiw_str
+    let fiw_summary = format!(
+        "has_query={} has_results={}",
+        fiw_str.contains("\"query\": \"gamma_uncommitted\""),
+        fiw_str.contains("\"results\":")
     );
+    expect![[r#"has_query=true has_results=true"#]].assert_eq(&fiw_summary);
+
+    // Shape checks are covered by the assertions above
 
     Ok(())
 }

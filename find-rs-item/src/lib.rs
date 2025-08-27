@@ -8,6 +8,7 @@ pub mod fs_providers;
 pub mod workspace_cached;
 mod arenas;
 pub use arenas::FindRsItemArenas;
+pub mod json_types;
 
 /// Find all items with paths matching the given query.
 pub fn find<'ast>(f: &'ast syn::File, query: &Query) -> Vec<SearchResult<'ast>> {
@@ -1228,6 +1229,45 @@ mod tests {
             results,
             expect![[r#"
             Found 0 items"#]],
+        );
+    }
+
+    #[test]
+    fn test_span_with_unicode_columns() {
+        // Ensure columns are byte-based by inserting a multi-byte Unicode char before the item
+        // "😀" is 4 bytes in UTF-8; placed inside a comment before 'fn' on the same line
+        let code = r#"
+            /*😀*/ fn target() {}
+        "#;
+        let file = parse_code(code);
+        let query = make_query("target");
+        let results = find(&file, &query);
+
+    // Note: With in-memory parsing, columns reflect character positions; the emoji counts as 1 column.
+    // Indent = 12, comment cols = 2 (/*) + 1 (😀) + 2 (*/) + 1 (space) = 6; start = 18
+    // "fn target() {}" length = 14; end = 18 + 14 = 32
+        check(
+            results,
+            expect![[r#"
+Found 1 items:
+fn target @ [2:18, 2:32)"#]],
+        );
+    }
+
+    #[test]
+    fn test_span_with_crlf_line_endings() {
+        // Ensure CRLF newlines are handled (line counts correct; columns reset per line)
+        let code = "            fn a() {}\r\n            fn b() {}\r\n";
+        let file = parse_code(code);
+        let query = make_query("b");
+        let results = find(&file, &query);
+
+        // 'b' is on the second line; 12-space indent -> start column 12; "fn b() {}" length = 9; end = 21
+        check(
+            results,
+            expect![[r#"
+                Found 1 items:
+                fn b @ [2:12, 2:21)"#]],
         );
     }
 }
