@@ -1,12 +1,11 @@
-use std::path::PathBuf;
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use crate::arenas::FindRsItemArenas;
+use crate::fs::WorkspaceError;
 use crate::fs_provider::FsProvider;
 use crate::full_sha::FullSha;
-use crate::fs::WorkspaceError;
 use bloomfilter::Bloom;
-
 
 /// Cache of historical filesystem states, keyed by canonical full git SHAs.
 #[derive(Default)]
@@ -41,64 +40,111 @@ impl<'a> FsState<'a> {
         vec_owned.sort();
         let arena_vec = arena.path_vec.alloc(vec_owned);
         let file_names_sorted: &'a [std::path::PathBuf] = arena_vec.as_slice();
-        Self { file_names_sorted, parsed_files, token_blooms, crate_names, module_names: HashMap::new() }
+        Self {
+            file_names_sorted,
+            parsed_files,
+            token_blooms,
+            crate_names,
+            module_names: HashMap::new(),
+        }
     }
-    pub fn file_names_sorted(&self) -> &'a [std::path::PathBuf] { self.file_names_sorted }
-    pub fn get_parsed_file(&self, path: &std::path::Path) -> Option<&'a syn::File> { self.parsed_files.get(path).copied() }
-    pub fn put_parsed_file(&mut self, path: &'a std::path::Path, file: &'a syn::File) { let _ = self.parsed_files.insert(path, file); }
-    pub fn put_token_bloom(&mut self, path: &'a std::path::Path, bloom: Bloom<Vec<u8>>) { let _ = self.token_blooms.insert(path, bloom); }
-    pub(crate) fn get_token_bloom(&self, path: &std::path::Path) -> Option<&Bloom<Vec<u8>>> { self.token_blooms.get(path) }
+    pub fn file_names_sorted(&self) -> &'a [std::path::PathBuf] {
+        self.file_names_sorted
+    }
+    pub fn get_parsed_file(&self, path: &std::path::Path) -> Option<&'a syn::File> {
+        self.parsed_files.get(path).copied()
+    }
+    pub fn put_parsed_file(&mut self, path: &'a std::path::Path, file: &'a syn::File) {
+        let _ = self.parsed_files.insert(path, file);
+    }
+    pub fn put_token_bloom(&mut self, path: &'a std::path::Path, bloom: Bloom<Vec<u8>>) {
+        let _ = self.token_blooms.insert(path, bloom);
+    }
+    pub(crate) fn get_token_bloom(&self, path: &std::path::Path) -> Option<&Bloom<Vec<u8>>> {
+        self.token_blooms.get(path)
+    }
     pub fn get_crate_ident(&self, path: &std::path::Path) -> Option<&'a syn::Ident> {
         let mut current_opt: Option<&std::path::Path> = Some(path);
         while let Some(current) = current_opt {
             let key = current.to_path_buf();
-            if let Some(id) = self.crate_names.get(&key) { return Some(*id); }
+            if let Some(id) = self.crate_names.get(&key) {
+                return Some(*id);
+            }
             current_opt = current.parent();
         }
         let root = std::path::PathBuf::from("");
         self.crate_names.get(&root).copied()
     }
-    pub fn any_crate_ident(&self) -> Option<&'a syn::Ident> { self.crate_names.values().next().copied() }
-    pub fn put_crate_ident(&mut self, path: &std::path::Path, ident: &'a syn::Ident) { let _ = self.crate_names.insert(path.to_path_buf(), ident); }
+    pub fn any_crate_ident(&self) -> Option<&'a syn::Ident> {
+        self.crate_names.values().next().copied()
+    }
+    pub fn put_crate_ident(&mut self, path: &std::path::Path, ident: &'a syn::Ident) {
+        let _ = self.crate_names.insert(path.to_path_buf(), ident);
+    }
     pub fn get_module_ident(&self, path: &std::path::Path) -> Option<&'a syn::Ident> {
-        if let Some(id) = self.module_names.get(path) { return Some(*id); }
+        if let Some(id) = self.module_names.get(path) {
+            return Some(*id);
+        }
         let mut current_opt: Option<&std::path::Path> = Some(path);
         while let Some(current) = current_opt {
             let key = current.to_path_buf();
-            if let Some(id) = self.module_names.get(&key) { return Some(*id); }
+            if let Some(id) = self.module_names.get(&key) {
+                return Some(*id);
+            }
             current_opt = current.parent();
         }
         None
     }
-    pub fn put_module_ident(&mut self, path: &std::path::Path, ident: &'a syn::Ident) { let _ = self.module_names.insert(path.to_path_buf(), ident); }
+    pub fn put_module_ident(&mut self, path: &std::path::Path, ident: &'a syn::Ident) {
+        let _ = self.module_names.insert(path.to_path_buf(), ident);
+    }
 }
 
 // Helper functions to mutate History<'a> safely while keeping arena lifetimes.
 // These are small convenience wrappers used by providers/workspace wrappers so
 // the complex lifetime-bearing types are manipulated in this module where
 // `FsState` and `History` are defined.
-pub(crate) fn insert_state_for_commit_from_files<'a>(history: &std::cell::RefCell<History<'a>>, arena: &'a FindRsItemArenas, commit: FullSha, files: &[std::path::PathBuf]) {
+pub(crate) fn insert_state_for_commit_from_files<'a>(
+    history: &std::cell::RefCell<History<'a>>,
+    arena: &'a FindRsItemArenas,
+    commit: FullSha,
+    files: &[std::path::PathBuf],
+) {
     let state = FsState::from_files_lazy(arena, files);
     let _ = history.borrow_mut().commits.insert(commit, state);
 }
 
-pub(crate) fn put_parsed_file_into_history<'a>(history: &std::cell::RefCell<History<'a>>, commit: &FullSha, path: &'a std::path::Path, file: &'a syn::File) -> Result<(), crate::fs::WorkspaceError> {
+pub(crate) fn put_parsed_file_into_history<'a>(
+    history: &std::cell::RefCell<History<'a>>,
+    commit: &FullSha,
+    path: &'a std::path::Path,
+    file: &'a syn::File,
+) -> Result<(), crate::fs::WorkspaceError> {
     let mut hist = history.borrow_mut();
     if let Some(state) = hist.commits.get_mut(commit) {
         state.put_parsed_file(path, file);
         Ok(())
     } else {
-        Err(crate::fs::WorkspaceError::GitRefNotFound { git_ref: commit.to_string() })
+        Err(crate::fs::WorkspaceError::GitRefNotFound {
+            git_ref: commit.to_string(),
+        })
     }
 }
 
-pub(crate) fn put_token_bloom_into_history<'a>(history: &std::cell::RefCell<History<'a>>, commit: &FullSha, path: &'a std::path::Path, bloom: Bloom<Vec<u8>>) -> Result<(), crate::fs::WorkspaceError> {
+pub(crate) fn put_token_bloom_into_history<'a>(
+    history: &std::cell::RefCell<History<'a>>,
+    commit: &FullSha,
+    path: &'a std::path::Path,
+    bloom: Bloom<Vec<u8>>,
+) -> Result<(), crate::fs::WorkspaceError> {
     let mut hist = history.borrow_mut();
     if let Some(state) = hist.commits.get_mut(commit) {
         state.put_token_bloom(path, bloom);
         Ok(())
     } else {
-        Err(crate::fs::WorkspaceError::GitRefNotFound { git_ref: commit.to_string() })
+        Err(crate::fs::WorkspaceError::GitRefNotFound {
+            git_ref: commit.to_string(),
+        })
     }
 }
 
@@ -117,7 +163,10 @@ pub(crate) fn parse_and_insert_file_and_bloom<'a>(
     }
 
     // Parse
-    let parsed = syn::parse_file(text).map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
+    let parsed =
+        syn::parse_file(text).map_err(|e| crate::fs::WorkspaceError::GitOperationFailed {
+            message: e.to_string(),
+        })?;
     let allocated = arena.syn_file.alloc(parsed);
     let file_ref: &'a syn::File = &*allocated;
 
@@ -126,7 +175,9 @@ pub(crate) fn parse_and_insert_file_and_bloom<'a>(
 
     // Build bloom filter
     let mut bloom = Bloom::new_for_fp_rate(64, 0.01);
-    struct IdentCollector<'b> { bloom: &'b mut Bloom<Vec<u8>> }
+    struct IdentCollector<'b> {
+        bloom: &'b mut Bloom<Vec<u8>>,
+    }
     impl<'b> syn::visit::Visit<'_> for IdentCollector<'b> {
         fn visit_ident(&mut self, ident: &syn::Ident) {
             let bytes = ident.to_string().into_bytes();
@@ -171,37 +222,62 @@ where
     }
 
     /// Get list of tracked files at a git ref; alloc paths into the provided repo arena and cache FsState.
-    pub fn tracked_files_at_ref(&self, arena: &'repo FindRsItemArenas, git_ref: &str) -> Result<&'repo [PathBuf], WorkspaceError> {
+    pub fn tracked_files_at_ref(
+        &self,
+        arena: &'repo FindRsItemArenas,
+        git_ref: &str,
+    ) -> Result<&'repo [PathBuf], WorkspaceError> {
         let full = self.resolve_ref(git_ref)?;
         if let Some(state) = self.history.borrow().commits.get(&full) {
             return Ok(state.file_names_sorted());
         }
-        let files = self.provider
+        let files = self
+            .provider
             .get_tracked_files_at_ref_provider(&full.to_hex_string())
             .map_err(|e| WorkspaceError::IoError { source: e })?;
         insert_state_for_commit_from_files(&self.history, arena, full, &files);
-        Ok(self.history.borrow().commits.get(&full).unwrap().file_names_sorted())
+        Ok(self
+            .history
+            .borrow()
+            .commits
+            .get(&full)
+            .unwrap()
+            .file_names_sorted())
     }
 
     /// Get parsed file contents at a git ref; parse + cache on miss (AST + bloom only).
-    pub fn file_contents_at_ref(&self, arena: &'repo FindRsItemArenas, git_ref: &str, path: &'repo std::path::Path) -> Result<&'repo syn::File, WorkspaceError> {
+    pub fn file_contents_at_ref(
+        &self,
+        arena: &'repo FindRsItemArenas,
+        git_ref: &str,
+        path: &'repo std::path::Path,
+    ) -> Result<&'repo syn::File, WorkspaceError> {
         let full = self.resolve_ref(git_ref)?;
         // Ensure state exists
         if !self.history.borrow().commits.contains_key(&full) {
-            let files = self.provider
+            let files = self
+                .provider
                 .get_tracked_files_at_ref_provider(&full.to_hex_string())
                 .map_err(|e| WorkspaceError::IoError { source: e })?;
             insert_state_for_commit_from_files(&self.history, arena, full, &files);
         }
         // Parsed cache hit
-        if let Some(parsed) = self.history.borrow().commits.get(&full).and_then(|s| s.get_parsed_file(path)) {
+        if let Some(parsed) = self
+            .history
+            .borrow()
+            .commits
+            .get(&full)
+            .and_then(|s| s.get_parsed_file(path))
+        {
             return Ok(parsed);
         }
         // Load and parse
-        let content = self.provider
+        let content = self
+            .provider
             .read_file_content_at_ref_provider(&full.to_hex_string(), path)
             .map_err(|e| WorkspaceError::IoError { source: e })?;
-        let parsed_ref = parse_and_insert_file_and_bloom(&self.history, arena, &full, path, &content)?;
+        let parsed_ref =
+            parse_and_insert_file_and_bloom(&self.history, arena, &full, path, &content)?;
         Ok(parsed_ref)
     }
 
@@ -209,11 +285,20 @@ where
     /// - Some(true) if Bloom says the ident is definitely absent
     /// - Some(false) if Bloom indicates the ident may be present
     /// - None if Bloom not available (unknown)
-    pub(crate) fn bloom_definitely_absent_at_ref(&self, arena: &'repo FindRsItemArenas, git_ref: &str, path: &std::path::Path, ident: &str) -> Option<bool> {
+    pub(crate) fn bloom_definitely_absent_at_ref(
+        &self,
+        arena: &'repo FindRsItemArenas,
+        git_ref: &str,
+        path: &std::path::Path,
+        ident: &str,
+    ) -> Option<bool> {
         let full = self.resolve_ref(git_ref).ok()?;
         // Ensure state exists (tracked files list); parsing happens in caller before this is used
         if !self.history.borrow().commits.contains_key(&full) {
-            let files = self.provider.get_tracked_files_at_ref_provider(&full.to_hex_string()).ok()?;
+            let files = self
+                .provider
+                .get_tracked_files_at_ref_provider(&full.to_hex_string())
+                .ok()?;
             insert_state_for_commit_from_files(&self.history, arena, full, &files);
         }
         let hist_borrow = self.history.borrow();
@@ -242,7 +327,8 @@ where
         if let Some(state) = &*cache.borrow() {
             return Ok(state.file_names_sorted());
         }
-        let files = self.provider
+        let files = self
+            .provider
             .get_tracked_files_provider()
             .map_err(|e| WorkspaceError::IoError { source: e })?;
         let state = FsState::from_files_lazy(arena, &files);
@@ -262,7 +348,8 @@ where
         'repo: 'request,
     {
         if cache.borrow().is_none() {
-            let files = self.provider
+            let files = self
+                .provider
                 .get_tracked_files_provider()
                 .map_err(|e| WorkspaceError::IoError { source: e })?;
             let state = FsState::from_files_lazy(arena, &files);
@@ -273,7 +360,8 @@ where
         if let Some(parsed) = state.get_parsed_file(path) {
             return Ok(parsed);
         }
-        let content = self.provider
+        let content = self
+            .provider
             .read_file_content_provider(path)
             .map_err(|e| WorkspaceError::IoError { source: e })?;
         // Parse and cache in request arena
@@ -283,16 +371,23 @@ where
             state.put_parsed_file(path, allocated_ref);
             // bloom
             let mut bloom = Bloom::new_for_fp_rate(64, 0.01);
-            struct IdentCollector<'b> { bloom: &'b mut Bloom<Vec<u8>> }
+            struct IdentCollector<'b> {
+                bloom: &'b mut Bloom<Vec<u8>>,
+            }
             impl<'b> syn::visit::Visit<'_> for IdentCollector<'b> {
-                fn visit_ident(&mut self, ident: &syn::Ident) { let bytes = ident.to_string().into_bytes(); self.bloom.set(&bytes); }
+                fn visit_ident(&mut self, ident: &syn::Ident) {
+                    let bytes = ident.to_string().into_bytes();
+                    self.bloom.set(&bytes);
+                }
             }
             let mut collector = IdentCollector { bloom: &mut bloom };
             syn::visit::visit_file(&mut collector, allocated_ref);
             state.put_token_bloom(path, bloom);
             return Ok(allocated_ref);
         }
-        Err(WorkspaceError::GitOperationFailed { message: "failed to parse worktree file".to_string() })
+        Err(WorkspaceError::GitOperationFailed {
+            message: "failed to parse worktree file".to_string(),
+        })
     }
 
     /// Worktree: Check per-file Bloom for identifier absence. Returns Some(true)
@@ -361,7 +456,10 @@ where
         if let Some(name) = crate::fs::crate_name_from_path_fallback(path) {
             let ident = syn::Ident::new(&name, proc_macro2::Span::call_site());
             let allocated = arena.syn_ident.alloc(ident);
-            let crate_dir = path.parent().map(|p| p.to_path_buf()).unwrap_or(std::path::PathBuf::from(""));
+            let crate_dir = path
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or(std::path::PathBuf::from(""));
             state.put_crate_ident(crate_dir.as_path(), allocated);
             return Some(allocated);
         }
@@ -404,25 +502,39 @@ where
     Fsp: FsProvider<'repo>,
 {
     /// At-ref: return or compute-and-cache crate ident for a path at ref.
-    pub fn crate_name_at_ref(&self, arena: &'repo FindRsItemArenas, git_ref: &str, path: &'repo std::path::Path) -> Option<&'repo syn::Ident> {
+    pub fn crate_name_at_ref(
+        &self,
+        arena: &'repo FindRsItemArenas,
+        git_ref: &str,
+        path: &'repo std::path::Path,
+    ) -> Option<&'repo syn::Ident> {
         let full = self.resolve_ref(git_ref).ok()?;
         // Ensure state exists
         if !self.history.borrow().commits.contains_key(&full) {
-            let files = self.provider.get_tracked_files_at_ref_provider(&full.to_hex_string()).ok()?;
+            let files = self
+                .provider
+                .get_tracked_files_at_ref_provider(&full.to_hex_string())
+                .ok()?;
             insert_state_for_commit_from_files(&self.history, arena, full, &files);
         }
         // Try cached first
         if let Some(state) = self.history.borrow().commits.get(&full)
             && let Some(id) = state.get_crate_ident(path)
-        { return Some(id); }
+        {
+            return Some(id);
+        }
         if let Some(state) = self.history.borrow().commits.get(&full)
             && let Some(id) = state.any_crate_ident()
-        { return Some(id); }
+        {
+            return Some(id);
+        }
         // Try reading Cargo.toml upwards at ref
         let mut current = path;
         while let Some(parent) = current.parent() {
             let cargo = parent.join("Cargo.toml");
-            if let Ok(content) = self.provider.read_file_content_at_ref_provider(&full.to_hex_string(), &cargo)
+            if let Ok(content) = self
+                .provider
+                .read_file_content_at_ref_provider(&full.to_hex_string(), &cargo)
                 && let Some(name) = crate::fs::parse_crate_name_from_toml(&content)
             {
                 let ident = syn::Ident::new(&name, proc_macro2::Span::call_site());
@@ -438,7 +550,16 @@ where
         if let Some(name) = crate::fs::crate_name_from_path_fallback(path) {
             let ident = syn::Ident::new(&name, proc_macro2::Span::call_site());
             let allocated = arena.syn_ident.alloc(ident);
-            let crate_dir_key = path.parent().and_then(|p| if p.file_name() == Some(std::ffi::OsStr::new("src")) { p.parent().map(|pp| pp.to_path_buf()) } else { None }).unwrap_or(std::path::PathBuf::from(""));
+            let crate_dir_key = path
+                .parent()
+                .and_then(|p| {
+                    if p.file_name() == Some(std::ffi::OsStr::new("src")) {
+                        p.parent().map(|pp| pp.to_path_buf())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(std::path::PathBuf::from(""));
             if let Some(state_mut) = self.history.borrow_mut().commits.get_mut(&full) {
                 state_mut.put_crate_ident(crate_dir_key.as_path(), allocated);
             }
@@ -448,16 +569,26 @@ where
     }
 
     /// At-ref: return or compute-and-cache module ident for a path at ref.
-    pub fn module_ident_at_ref(&self, arena: &'repo FindRsItemArenas, git_ref: &str, path: &'repo std::path::Path) -> Option<&'repo syn::Ident> {
+    pub fn module_ident_at_ref(
+        &self,
+        arena: &'repo FindRsItemArenas,
+        git_ref: &str,
+        path: &'repo std::path::Path,
+    ) -> Option<&'repo syn::Ident> {
         let full = self.resolve_ref(git_ref).ok()?;
         // Ensure state exists
         if !self.history.borrow().commits.contains_key(&full) {
-            let files = self.provider.get_tracked_files_at_ref_provider(&full.to_hex_string()).ok()?;
+            let files = self
+                .provider
+                .get_tracked_files_at_ref_provider(&full.to_hex_string())
+                .ok()?;
             insert_state_for_commit_from_files(&self.history, arena, full, &files);
         }
         if let Some(state) = self.history.borrow().commits.get(&full)
             && let Some(id) = state.get_module_ident(path)
-        { return Some(id); }
+        {
+            return Some(id);
+        }
         if let Some(ident_name) = crate::fs::module_name_from_path(path) {
             let ident = syn::Ident::new(&ident_name, proc_macro2::Span::call_site());
             let allocated = arena.syn_ident.alloc(ident);

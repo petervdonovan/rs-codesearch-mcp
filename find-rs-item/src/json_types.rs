@@ -188,8 +188,14 @@ fn docs_from_attrs(attrs: &[syn::Attribute]) -> Option<String> {
     for attr in attrs {
         if attr.path().is_ident("doc") {
             if let syn::Meta::NameValue(nv) = &attr.meta {
-                if let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(l), .. }) = &nv.value {
-                    if !acc.is_empty() { acc.push('\n'); }
+                if let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(l),
+                    ..
+                }) = &nv.value
+                {
+                    if !acc.is_empty() {
+                        acc.push('\n');
+                    }
                     acc.push_str(&l.value());
                 }
             }
@@ -272,53 +278,54 @@ impl<'a> SearchResult<'a> {
 
 #[cfg(test)]
 mod tests {
-        use super::*;
+    use super::*;
 
-        fn to_pretty_json(v: &impl serde::Serialize) -> String {
-                serde_json::to_string_pretty(v).unwrap() + "\n"
-        }
+    fn to_pretty_json(v: &impl serde::Serialize) -> String {
+        serde_json::to_string_pretty(v).unwrap() + "\n"
+    }
 
-        #[test]
-        fn json_item_function_no_context() {
-                let file: syn::File = syn::parse_quote! {
-                        /// doc line 1
-                        /// doc line 2
-                        fn hello() {}
-                };
-                let query = crate::Query::new("hello").unwrap();
-                let results = crate::find(&file, &query);
-                assert_eq!(results.len(), 1);
-            let j = results[0].to_json(std::path::Path::new("src/lib.rs"));
-            assert_eq!(j.file, "src/lib.rs");
-            assert!(j.errors.is_none());
-            assert!(j.context.is_empty());
-            assert_eq!(j.item.container, ItemContainerKind::Item);
-            assert_eq!(j.item.kind, "function");
-            assert_eq!(j.item.name, "hello");
-            assert_eq!(j.item.docs.as_deref(), Some(" doc line 1\n doc line 2"));
-            assert_eq!(j.item.span.start.line, 1);
-            assert_eq!(j.item.span.start.column, 0);
-        }
+    #[test]
+    fn json_item_function_no_context() {
+        let file: syn::File = syn::parse_quote! {
+                /// doc line 1
+                /// doc line 2
+                fn hello() {}
+        };
+        let query = crate::Query::new("hello").unwrap();
+        let results = crate::find(&file, &query);
+        assert_eq!(results.len(), 1);
+        let j = results[0].to_json(std::path::Path::new("src/lib.rs"));
+        assert_eq!(j.file, "src/lib.rs");
+        assert!(j.errors.is_none());
+        assert!(j.context.is_empty());
+        assert_eq!(j.item.container, ItemContainerKind::Item);
+        assert_eq!(j.item.kind, "function");
+        assert_eq!(j.item.name, "hello");
+        assert_eq!(j.item.docs.as_deref(), Some(" doc line 1\n doc line 2"));
+        assert_eq!(j.item.span.start.line, 1);
+        assert_eq!(j.item.span.start.column, 0);
+    }
 
-        #[test]
-        fn json_context_impl_naming() {
-                let impl_block: syn::ItemImpl = syn::parse_quote! {
-                        impl std::fmt::Display for MyStruct {
-                                fn fmt(&self) -> String { String::new() }
-                        }
-                };
-                let impl_item_fn: syn::ImplItem = syn::parse_quote! { fn fmt(&self) -> String { String::new() } };
+    #[test]
+    fn json_context_impl_naming() {
+        let impl_block: syn::ItemImpl = syn::parse_quote! {
+                impl std::fmt::Display for MyStruct {
+                        fn fmt(&self) -> String { String::new() }
+                }
+        };
+        let impl_item_fn: syn::ImplItem =
+            syn::parse_quote! { fn fmt(&self) -> String { String::new() } };
 
-                let sr = crate::SearchResult {
-                        context: vec![StackEntry::ImplBlock(&impl_block)],
-                        found_item: crate::FoundItem::ImplItem(&impl_item_fn),
-                };
-                let j = sr.to_json(std::path::Path::new("src/lib.rs"));
-            let got = to_pretty_json(&j);
-            // Name starts with impl, includes trait and type names (format from quote! not strictly fixed)
-            assert!(got.contains("\"name\": \"impl "));
-            assert!(got.contains("Display"));
-            assert!(got.contains("MyStruct"));
-            assert!(got.contains("\"container\": \"impl_item\""));
-        }
+        let sr = crate::SearchResult {
+            context: vec![StackEntry::ImplBlock(&impl_block)],
+            found_item: crate::FoundItem::ImplItem(&impl_item_fn),
+        };
+        let j = sr.to_json(std::path::Path::new("src/lib.rs"));
+        let got = to_pretty_json(&j);
+        // Name starts with impl, includes trait and type names (format from quote! not strictly fixed)
+        assert!(got.contains("\"name\": \"impl "));
+        assert!(got.contains("Display"));
+        assert!(got.contains("MyStruct"));
+        assert!(got.contains("\"container\": \"impl_item\""));
+    }
 }

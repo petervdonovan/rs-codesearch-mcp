@@ -1,9 +1,9 @@
 use std::collections::HashMap;
-use std::process::Command;
 use std::path::PathBuf;
+use std::process::Command;
 
-use crate::full_sha::FullSha;
 use crate::fs_provider::FsProvider;
+use crate::full_sha::FullSha;
 
 /// Real filesystem + git provider. Only responsible for IO (git, fs).
 pub struct PhysicalFs {
@@ -37,14 +37,20 @@ impl<'repo> FsProvider<'repo> for PhysicalFs {
         Ok(files)
     }
 
-    fn get_tracked_files_at_ref_provider(&self, git_ref: &str) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
+    fn get_tracked_files_at_ref_provider(
+        &self,
+        git_ref: &str,
+    ) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
         let output = Command::new("git")
             .args(["ls-tree", "-r", "--name-only", git_ref, "."])
             .current_dir(&self.repo_root)
             .output()?;
 
         if !output.status.success() {
-            return Err(std::io::Error::other(format!("git ls-tree command failed for ref: {}", git_ref)));
+            return Err(std::io::Error::other(format!(
+                "git ls-tree command failed for ref: {}",
+                git_ref
+            )));
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -72,7 +78,11 @@ impl<'repo> FsProvider<'repo> for PhysicalFs {
         std::fs::read_to_string(full_path)
     }
 
-    fn read_file_content_at_ref_provider(&self, git_ref: &str, path: &std::path::Path) -> Result<String, std::io::Error> {
+    fn read_file_content_at_ref_provider(
+        &self,
+        git_ref: &str,
+        path: &std::path::Path,
+    ) -> Result<String, std::io::Error> {
         // Normalize to repo-root-relative string
         let rel = if path.is_absolute() {
             if let Ok(stripped) = path.strip_prefix(&self.repo_root) {
@@ -92,7 +102,10 @@ impl<'repo> FsProvider<'repo> for PhysicalFs {
             .output()?;
 
         if !output.status.success() {
-            return Err(std::io::Error::other(format!("git show command failed for {}:./{}", git_ref, path_str)));
+            return Err(std::io::Error::other(format!(
+                "git show command failed for {}:./{}",
+                git_ref, path_str
+            )));
         }
 
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
@@ -104,15 +117,20 @@ impl<'repo> FsProvider<'repo> for PhysicalFs {
             .args(["rev-parse", "--verify", git_ref])
             .current_dir(&self.repo_root)
             .output()
-            .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e.to_string() })?;
+            .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed {
+                message: e.to_string(),
+            })?;
 
         if !output.status.success() {
-            return Err(crate::fs::WorkspaceError::GitRefNotFound { git_ref: git_ref.to_string() });
+            return Err(crate::fs::WorkspaceError::GitRefNotFound {
+                git_ref: git_ref.to_string(),
+            });
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let resolved = stdout.to_string();
-        <FullSha as std::str::FromStr>::from_str(resolved.trim()).map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e })
+        <FullSha as std::str::FromStr>::from_str(resolved.trim())
+            .map_err(|e| crate::fs::WorkspaceError::GitOperationFailed { message: e })
     }
 }
 
@@ -131,7 +149,11 @@ impl Default for MockFs {
 
 impl MockFs {
     pub fn new() -> Self {
-        Self { files: HashMap::new(), commits: HashMap::new(), commit_contents: HashMap::new() }
+        Self {
+            files: HashMap::new(),
+            commits: HashMap::new(),
+            commit_contents: HashMap::new(),
+        }
     }
 }
 
@@ -142,7 +164,10 @@ impl<'repo> FsProvider<'repo> for MockFs {
         Ok(v)
     }
 
-    fn get_tracked_files_at_ref_provider(&self, git_ref: &str) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
+    fn get_tracked_files_at_ref_provider(
+        &self,
+        git_ref: &str,
+    ) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
         if let Ok(full) = <FullSha as std::str::FromStr>::from_str(git_ref) {
             if let Some(list) = self.commits.get(&full) {
                 return Ok(list.clone());
@@ -160,10 +185,17 @@ impl<'repo> FsProvider<'repo> for MockFs {
         }
     }
 
-    fn read_file_content_at_ref_provider(&self, git_ref: &str, path: &std::path::Path) -> Result<String, std::io::Error> {
+    fn read_file_content_at_ref_provider(
+        &self,
+        git_ref: &str,
+        path: &std::path::Path,
+    ) -> Result<String, std::io::Error> {
         if let Ok(full) = <FullSha as std::str::FromStr>::from_str(git_ref) {
             if let Some(map) = self.commit_contents.get(&full)
-                && let Some(s) = map.get(path) { return Ok(s.clone()); }
+                && let Some(s) = map.get(path)
+            {
+                return Ok(s.clone());
+            }
             return Err(std::io::Error::other("file not found at ref in mock"));
         }
         Err(std::io::Error::other("invalid commit hex"))
@@ -187,6 +219,8 @@ impl<'repo> FsProvider<'repo> for MockFs {
                 return Ok(matches[0]);
             }
         }
-        Err(crate::fs::WorkspaceError::GitRefNotFound { git_ref: git_ref.to_string() })
+        Err(crate::fs::WorkspaceError::GitRefNotFound {
+            git_ref: git_ref.to_string(),
+        })
     }
 }

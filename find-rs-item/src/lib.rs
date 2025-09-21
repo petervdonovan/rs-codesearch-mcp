@@ -1,12 +1,12 @@
 use syn::visit::Visit;
 
+mod arenas;
 mod display;
 pub mod fs;
-pub mod full_sha;
 pub mod fs_provider;
 pub mod fs_providers;
+pub mod full_sha;
 pub mod workspace_cached;
-mod arenas;
 pub use arenas::FindRsItemArenas;
 pub mod json_types;
 
@@ -18,14 +18,18 @@ pub fn find<'ast>(f: &'ast syn::File, query: &Query) -> Vec<SearchResult<'ast>> 
 /// Find all items with paths matching the given query, starting with the given context stack.
 /// This allows filesystem search to inject crate and module context before the search begins,
 /// enabling queries like "crate_name::MyStruct" to work correctly.
-pub fn find_with_context<'ast>(f: &'ast syn::File, query: &Query, initial_context: Vec<StackEntry<'ast>>) -> Vec<SearchResult<'ast>> {
+pub fn find_with_context<'ast>(
+    f: &'ast syn::File,
+    query: &Query,
+    initial_context: Vec<StackEntry<'ast>>,
+) -> Vec<SearchResult<'ast>> {
     let mut visitor = SearchVisitor {
         stack: initial_context,
         query,
         results: Vec::new(),
         scopes: vec![Scope {
             use_statements: Vec::new(),
-    }],
+        }],
     };
 
     visitor.visit_file(f);
@@ -73,12 +77,8 @@ struct Scope<'ast> {
 pub enum StackEntry<'ast> {
     Module(&'ast syn::ItemMod),
     ImplBlock(&'ast syn::ItemImpl),
-    FileModule {
-        snake_name: &'ast syn::Ident,
-    },
-    Crate {
-        snake_name: &'ast syn::Ident
-    }
+    FileModule { snake_name: &'ast syn::Ident },
+    Crate { snake_name: &'ast syn::Ident },
 }
 
 impl<'a, 'ast> Visit<'ast> for SearchVisitor<'a, 'ast> {
@@ -99,7 +99,7 @@ impl<'a, 'ast> Visit<'ast> for SearchVisitor<'a, 'ast> {
             self.results.push(result);
         }
 
-    syn::visit::visit_item(self, item);
+        syn::visit::visit_item(self, item);
     }
 
     fn visit_item_mod(&mut self, item_mod: &'ast syn::ItemMod) {
@@ -107,14 +107,12 @@ impl<'a, 'ast> Visit<'ast> for SearchVisitor<'a, 'ast> {
         let stack_entry = StackEntry::Module(item_mod);
         self.stack.push(stack_entry);
 
-        
         self.scopes.push(Scope {
             use_statements: Vec::new(),
         });
 
-    syn::visit::visit_item_mod(self, item_mod);
+        syn::visit::visit_item_mod(self, item_mod);
 
-        
         self.stack.pop();
         self.scopes.pop();
     }
@@ -129,7 +127,7 @@ impl<'a, 'ast> Visit<'ast> for SearchVisitor<'a, 'ast> {
         let stack_entry = StackEntry::ImplBlock(item_impl);
         self.stack.push(stack_entry);
 
-    syn::visit::visit_item_impl(self, item_impl);
+        syn::visit::visit_item_impl(self, item_impl);
 
         // Pop the impl block from the stack
         self.stack.pop();
@@ -145,7 +143,7 @@ impl<'a, 'ast> Visit<'ast> for SearchVisitor<'a, 'ast> {
             self.results.push(result);
         }
 
-    syn::visit::visit_impl_item(self, impl_item);
+        syn::visit::visit_impl_item(self, impl_item);
     }
 }
 
@@ -542,7 +540,7 @@ pub(crate) fn get_item_ident(item: &syn::Item) -> Option<&syn::Ident> {
 }
 
 pub(crate) fn get_impl_item_ident(item: &syn::ImplItem) -> Option<&syn::Ident> {
-    match item{
+    match item {
         syn::ImplItem::Const(impl_item_const) => Some(&impl_item_const.ident),
         syn::ImplItem::Fn(impl_item_fn) => Some(&impl_item_fn.sig.ident),
         syn::ImplItem::Type(impl_item_type) => Some(&impl_item_type.ident),
@@ -1024,7 +1022,10 @@ mod tests {
             found_item: FoundItem::Item(&fn_item),
         };
 
-        check_string(&result_no_context.to_string(), expect!["fn target @ [1:0, 1:0)"]);
+        check_string(
+            &result_no_context.to_string(),
+            expect!["fn target @ [1:0, 1:0)"],
+        );
         check_string(
             &result_with_context.to_string(),
             expect!["mod outer @ [1:0, 1:0) -> mod outer @ [1:0, 1:0) -> fn target @ [1:0, 1:0)"],
@@ -1243,9 +1244,9 @@ mod tests {
         let query = make_query("target");
         let results = find(&file, &query);
 
-    // Note: With in-memory parsing, columns reflect character positions; the emoji counts as 1 column.
-    // Indent = 12, comment cols = 2 (/*) + 1 (😀) + 2 (*/) + 1 (space) = 6; start = 18
-    // "fn target() {}" length = 14; end = 18 + 14 = 32
+        // Note: With in-memory parsing, columns reflect character positions; the emoji counts as 1 column.
+        // Indent = 12, comment cols = 2 (/*) + 1 (😀) + 2 (*/) + 1 (space) = 6; start = 18
+        // "fn target() {}" length = 14; end = 18 + 14 = 32
         check(
             results,
             expect![[r#"

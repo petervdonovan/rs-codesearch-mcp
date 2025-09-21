@@ -6,7 +6,6 @@ use std::str::FromStr;
 pub struct FullSha([u8; 20]);
 
 impl FullSha {
-
     /// Return a lower-case hex string representation.
     pub fn to_hex_string(&self) -> String {
         let mut s = String::with_capacity(40);
@@ -29,7 +28,9 @@ impl FullSha {
         }
 
         for (i, ch) in p.chars().enumerate() {
-            let val = ch.to_digit(16).ok_or_else(|| format!("invalid hex char: {}", ch))? as u8;
+            let val = ch
+                .to_digit(16)
+                .ok_or_else(|| format!("invalid hex char: {}", ch))? as u8;
             let byte = self.0[i / 2];
             let nib = if (i % 2) == 0 { byte >> 4 } else { byte & 0x0f };
             if nib != val {
@@ -58,7 +59,7 @@ impl FromStr for FullSha {
 
         let mut bytes = [0u8; 20];
         for i in 0..20 {
-            let hi = u8::from_str_radix(&s[2*i..2*i+2], 16).map_err(|e| e.to_string())?;
+            let hi = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|e| e.to_string())?;
             bytes[i] = hi;
         }
         Ok(FullSha(bytes))
