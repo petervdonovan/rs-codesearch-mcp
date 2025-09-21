@@ -82,27 +82,6 @@ async fn client_server_mock_repo() -> Result<(), Box<dyn std::error::Error>> {
     cmd.args(["llvm-cov", "run", "--bin", "rs-mcp", "--no-report"]);
     cmd.current_dir(&workspace_root);
     cmd.env("RS_MCP_REPO_ROOT", temp_repo.path());
-    // assert!(build_status.success(), "cargo run server failed");
-
-    // // Determine server binary path; first try Cargo-provided env var for this bin
-    // let server_path = std::env::var("CARGO_BIN_EXE_rs-mcp")
-    //       .or_else(|_| std::env::var("RS_MCP_SERVER"))
-    //       .unwrap_or_else(|_| {
-    //     // compute from crate manifest dir: <crate>/../target/debug/rs-mcp
-    //     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    //     let fallback = manifest_dir
-    //       .parent()
-    //       .unwrap_or(&manifest_dir)
-    //       .join("target").join("debug").join("rs-mcp");
-    //     fallback.to_string_lossy().to_string()
-    //   });
-
-    // // Help diagnose path issues
-    // assert!(std::path::Path::new(&server_path).exists(), "server binary not found at {}", server_path);
-
-    // Point server to the mock repo root by setting current_dir
-    // let mut cmd = tokio::process::Command::new(server_path);
-    // cmd.current_dir(temp_repo.path());
 
     // Enable coverage collection for the child process
     let cov_dir = workspace_root.join("target").join("llvm-cov-target");
